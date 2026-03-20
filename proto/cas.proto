@@ -1,0 +1,13 @@
+syntax = "proto3";
+package buildfarm;
+
+service CasService {
+  rpc Upload   (stream UploadChunk) returns (Digest);
+  rpc Download (Digest)             returns (stream DownloadChunk);
+  rpc Exists   (Digest)             returns (ExistsResponse);
+}
+
+message UploadChunk    { bytes  data   = 1; }
+message DownloadChunk  { bytes  data   = 1; }
+message Digest         { string hash   = 1; uint64 size = 2; }
+message ExistsResponse { bool   exists = 1; }

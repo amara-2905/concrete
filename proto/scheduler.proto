@@ -1,0 +1,25 @@
+syntax = "proto3";
+package buildfarm;
+
+service SchedulerService {
+  rpc SubmitBuild (BuildRequest) returns (BuildResponse);
+  rpc WatchBuild  (WatchRequest) returns (stream BuildEvent);
+}
+
+message BuildRequest {
+  repeated string sources  = 1;
+  string          compiler = 2;
+  repeated string flags    = 3;
+}
+
+message BuildResponse { string build_id = 1; }
+message WatchRequest  { string build_id = 1; }
+
+message BuildEvent {
+  string build_id   = 1;
+  string status     = 2;
+  int32  total      = 3;
+  int32  completed  = 4;
+  int32  cache_hits = 5;
+  string stderr     = 6;
+}

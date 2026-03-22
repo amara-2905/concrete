@@ -14,10 +14,17 @@ impl BlobStore {
     }
 
     pub fn minio(url: &str, bucket: &str) -> anyhow::Result<Self> {
+        let access_key = std::env::var("MINIO_ACCESS_KEY")
+            .unwrap_or_else(|_| "minioadmin".to_string());
+        let secret_key = std::env::var("MINIO_SECRET_KEY")
+            .unwrap_or_else(|_| "minioadmin".to_string());
         let store = object_store::aws::AmazonS3Builder::new()
             .with_endpoint(url)
             .with_bucket_name(bucket)
             .with_allow_http(true)
+            .with_access_key_id(access_key)
+            .with_secret_access_key(secret_key)
+            .with_region("us-east-1")
             .build()?;
         Ok(Self { inner: Arc::new(store) })
     }

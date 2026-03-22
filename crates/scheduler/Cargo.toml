@@ -4,11 +4,21 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tonic.workspace   = true
-prost.workspace   = true
-tokio.workspace   = true
-anyhow.workspace  = true
-tracing.workspace = true
+tokio.workspace              = true
+tonic.workspace              = true
+prost.workspace              = true
+tokio-stream.workspace       = true
+anyhow.workspace             = true
+tracing.workspace            = true
+tracing-subscriber.workspace = true
+serde.workspace              = true
+serde_json.workspace         = true
+sha2.workspace               = true
+hex.workspace                = true
+uuid.workspace               = true
+petgraph.workspace           = true
+bytes.workspace              = true
+walkdir.workspace            = true
 common = { path = "../common" }
 
 [build-dependencies]

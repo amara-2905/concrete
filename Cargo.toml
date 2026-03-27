@@ -36,3 +36,4 @@ object_store       = { version = "0.9", features = ["aws"] }
 walkdir            = "2"
 prometheus         = "0.13"
 bytes              = "1"
+lazy_static = "1"

@@ -22,6 +22,8 @@ uuid.workspace               = true
 petgraph.workspace           = true
 bytes.workspace              = true
 walkdir.workspace            = true
+prometheus.workspace         = true
+lazy_static.workspace        = true
 common = { path = "../common" }
 
 [build-dependencies]

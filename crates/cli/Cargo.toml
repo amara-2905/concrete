@@ -12,4 +12,11 @@ reqwest.workspace    = true
 serde.workspace      = true
 serde_json.workspace = true
 tracing.workspace    = true
+tonic.workspace        = true       # <-- add
+prost.workspace        = true       # <-- add
+tokio-stream.workspace = true       # <-- add
+walkdir.workspace      = true       # <-- add
 common = { path = "../common" }
+
+[build-dependencies]
+tonic-build.workspace = true        # <-- add

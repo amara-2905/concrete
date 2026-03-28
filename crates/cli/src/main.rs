@@ -95,7 +95,8 @@ async fn cmd_build(
     println!("build submitted: {}", build_id);
 
     // 2. Open WatchBuild gRPC stream for live progress
-    let grpc_addr = scheduler.replace("3000", "50052");
+    let grpc_addr = std::env::var("SCHEDULER_GRPC")
+        .unwrap_or_else(|_| scheduler.replace(":3000", ":50052"));
     let mut client = SchedulerServiceClient::connect(grpc_addr).await?;
     let mut stream = client
         .watch_build(WatchRequest { build_id })

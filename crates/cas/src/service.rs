@@ -49,7 +49,7 @@ impl CasService for CasServiceImpl {
 
         let data = self.store.get(&hash).await
             .map_err(|_| Status::not_found(format!("blob not found: {}", hash)))?;
-
+        tracing::info!("downloading blob hash={} size={}", hash, data.len());
         let (tx, rx) = tokio::sync::mpsc::channel(32);
 
         tokio::spawn(async move {

@@ -17,7 +17,8 @@ spec:
           image: buildfarm/scheduler:latest
           imagePullPolicy: Never
           ports:
-            - containerPort: 50052
+            - containerPort: 3000   
+            - containerPort: 50052 
           env:
             - name: REDIS_URL
               value: "redis://redis:6379"
@@ -32,5 +33,9 @@ spec:
   selector:
     app: scheduler
   ports:
-    - port: 50052
+    - name: http
+      port: 3000
+      targetPort: 3000
+    - name: grpc
+      port: 50052
       targetPort: 50052

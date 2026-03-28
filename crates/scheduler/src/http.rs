@@ -90,6 +90,64 @@ async fn process_build(build_id: String, req: BuildRequest, state: AppState) {
     }
 }
 
+/// Weighted least-connections load balancer (CO2).
+/// Finds the active worker with the shortest personal queue.
+/// Falls back to the global work_queue if no workers are heartbeating.
+async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> String {
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg("worker:*")
+        .query_async(conn)
+        .await
+        .unwrap_or_default();
+
+    if keys.is_empty() {
+        return "work_queue".to_string();
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let mut best_queue = "work_queue".to_string();
+    let mut best_score = i64::MIN;
+
+    for key in keys {
+        // Skip workers that haven't heartbeated in the last 15 seconds
+        let last_seen: Option<u64> = redis::cmd("HGET")
+            .arg(&key)
+            .arg("last_seen")
+            .query_async(conn)
+            .await
+            .unwrap_or(None);
+
+        if let Some(ts) = last_seen {
+            if now.saturating_sub(ts) > 15 {
+                continue; // stale worker
+            }
+        } else {
+            continue; // no heartbeat at all
+        }
+
+        // Score = negative queue length (shorter queue = higher score)
+        let worker_id = key.trim_start_matches("worker:");
+        let queue_name = format!("queue:{}", worker_id);
+        let queue_len: i64 = redis::cmd("LLEN")
+            .arg(&queue_name)
+            .query_async(conn)
+            .await
+            .unwrap_or(0);
+
+        let score = -queue_len;
+        if score > best_score {
+            best_score = score;
+            best_queue = queue_name;
+        }
+    }
+
+    best_queue
+}
+
 pub async fn run_build(build_id: String, req: BuildRequest, state: AppState) -> anyhow::Result<()> {
     // 1. Scan all source files and build actions
     let builder = ActionBuilder::new(state.cas_addr.clone());
@@ -126,8 +184,10 @@ pub async fn run_build(build_id: String, req: BuildRequest, state: AppState) -> 
 
         // Push job to Redis work queue
         let job = serde_json::to_string(&DispatchJob { action, action_key: key })?;
+        let queue = pick_worker_queue(&mut conn).await;
+        tracing::info!("dispatching to queue: {}", queue);
         redis::cmd("RPUSH")
-            .arg("work_queue")
+            .arg(&queue)
             .arg(&job)
             .query_async::<_, ()>(&mut conn)
             .await?;
@@ -149,9 +209,13 @@ async fn wait_for_action(action_id: &str, redis_url: &str) -> anyhow::Result<()>
     let mut pubsub = client.get_async_pubsub().await?;
     pubsub.subscribe(format!("done:{}", action_id)).await?;
     let mut stream = pubsub.on_message();
+
     tokio::time::timeout(
         std::time::Duration::from_secs(300),
         async { stream.next().await },
-    ).await.ok();
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timeout waiting for action {}", action_id))?;
+
     Ok(())
 }

@@ -3466,6 +3466,7 @@ dependencies = [
  "tonic-build",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "walkdir",
 ]
 

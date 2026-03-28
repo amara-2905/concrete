@@ -55,22 +55,73 @@ async fn main() -> anyhow::Result<()> {
         axum::serve(listener, metrics_app).await.unwrap();
     });
 
+    // ── Worker heartbeat ──────────────────────────────────────────────────
+    // Reports this worker to Redis every 5s so the scheduler's
+    // load balancer can find active workers (CO2)
+    let worker_id = uuid::Uuid::new_v4().to_string();
+    let heartbeat_redis = redis::Client::open(
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into())
+    )?;
+    let mut heartbeat_conn = heartbeat_redis
+        .get_multiplexed_async_connection().await?;
+    let heartbeat_key = format!("worker:{}", worker_id);
+
+    tokio::spawn(async move {
+        loop {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+
+            redis::cmd("HSET")
+                .arg(&heartbeat_key)
+                .arg("last_seen")
+                .arg(now)
+                .query_async::<_, ()>(&mut heartbeat_conn)
+                .await.ok();
+
+            redis::cmd("EXPIRE")
+                .arg(&heartbeat_key)
+                .arg(15)
+                .query_async::<_, ()>(&mut heartbeat_conn)
+                .await.ok();
+
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+    // ─────────────────────────────────────────────────────────────────────
+
     tracing::info!("worker started, waiting for jobs...");
 
     loop {
-        let result: Option<(String, String)> = redis::cmd("BLPOP")
+        let result: Option<String> = redis::cmd("BRPOPLPUSH")
             .arg("work_queue")
+            .arg("processing_queue")
             .arg(5)
             .query_async(&mut conn)
             .await?;
 
-        if let Some((_, payload)) = result {
+        if let Some(payload) = result {
             let job: QueueJob = serde_json::from_str(&payload)?;
             tracing::info!("received job id={} key={}", job.action.id, job.action_key);
+
             let timer = BUILD_DURATION.start_timer();
-            if let Err(e) = execute::execute(&job.action, &job.action_key, &mut cas, &mut conn).await {
-                tracing::error!("action {} failed: {}", job.action.id, e);
+
+            match execute::execute(&job.action, &job.action_key, &mut cas, &mut conn).await {
+                Ok(_) => {
+                    redis::cmd("LREM")
+                        .arg("processing_queue")
+                        .arg(1)
+                        .arg(&payload)
+                        .query_async::<_, ()>(&mut conn)
+                        .await?;
+                    tracing::info!("action {} completed successfully", job.action.id);
+                }
+                Err(e) => {
+                    tracing::error!("action {} failed: {}", job.action.id, e);
+                }
             }
+
             timer.observe_duration();
         }
     }

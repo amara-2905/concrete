@@ -1,8 +1,9 @@
-#include "shared.h"
-#include "util.h"
+#include "math/math.h"
+#include "utils/utils.h"
+#include <iostream>
 
 int main() {
-    int result = add(2, 3);
-    int sq = square(4);
-    return result + sq;
+    std::cout << "Sum: " << add(3, 4) << std::endl;
+    std::cout << "Msg: " << greet("BuildFarm") << std::endl;
+    return 0;
 }

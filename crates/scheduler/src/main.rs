@@ -1,5 +1,4 @@
-mod scanner;
-mod action_builder;
+// crates/scheduler/src/main.rs
 mod dag;
 mod http;
 mod grpc;
@@ -48,8 +47,6 @@ async fn main() -> anyhow::Result<()> {
     let app_state = http::AppState::new(redis_url.clone(), cas_addr);
 
     // ── Watchdog task ─────────────────────────────────────────────────────────
-    // Scans processing_queue every 60s and re-queues any stale jobs
-    // whose worker died before completing them (CO3 — fault recovery)
     let watchdog_redis = redis::Client::open(redis_url.clone())?;
     let mut watchdog_conn = watchdog_redis
         .get_multiplexed_async_connection().await?;
@@ -87,9 +84,8 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
-    // ─────────────────────────────────────────────────────────────────────────
 
-    // HTTP server (axum) — CLI submits builds here
+    // ── HTTP server ───────────────────────────────────────────────────────────
     let app = axum::Router::new()
         .route("/builds", axum::routing::post(http::submit_build))
         .route("/metrics", axum::routing::get(metrics_handler))
@@ -98,7 +94,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("scheduler HTTP API listening on {}", http_addr);
     let listener = tokio::net::TcpListener::bind(http_addr).await?;
 
-    // gRPC server (tonic) — CLI watches build progress here
+    // ── gRPC server ───────────────────────────────────────────────────────────
     let grpc_addr = "0.0.0.0:50052".parse::<std::net::SocketAddr>()?;
     tracing::info!("scheduler gRPC listening on {}", grpc_addr);
     let scheduler_svc = SchedulerServiceServer::new(

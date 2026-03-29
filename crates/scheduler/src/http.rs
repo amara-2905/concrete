@@ -1,5 +1,4 @@
 // crates/scheduler/src/http.rs
-use std::path::PathBuf;
 use std::sync::Arc;
 use axum::{extract::State, response::IntoResponse, Json};
 use dashmap::DashMap;
@@ -7,9 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_stream::StreamExt;
 use common::action::BuildAction;
-use crate::action_builder::ActionBuilder;
 use crate::dag::BuildGraph;
-use crate::scanner::scan_dependencies;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -43,11 +40,13 @@ impl AppState {
     }
 }
 
+// ── Request / response types ──────────────────────────────────────────────────
+
+/// The CLI now sends fully-built actions with file contents already uploaded
+/// to CAS. The scheduler never touches the filesystem — it only dispatches.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BuildRequest {
-    pub sources:  Vec<String>,
-    pub compiler: String,
-    pub flags:    Vec<String>,
+    pub actions: Vec<BuildAction>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +70,8 @@ struct DispatchJob<'a> {
     action_key: &'a str,
 }
 
+// ── Handlers ─────────────────────────────────────────────────────────────────
+
 pub async fn submit_build(
     State(state): State<AppState>,
     Json(req): Json<BuildRequest>,
@@ -89,6 +90,8 @@ async fn process_build(build_id: String, req: BuildRequest, state: AppState) {
         }
     }
 }
+
+// ── Load balancer ─────────────────────────────────────────────────────────────
 
 /// Weighted least-connections load balancer (CO2).
 /// Finds the active worker with the shortest personal queue.
@@ -113,7 +116,6 @@ async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> Stri
     let mut best_score = i64::MIN;
 
     for key in keys {
-        // Skip workers that haven't heartbeated in the last 15 seconds
         let last_seen: Option<u64> = redis::cmd("HGET")
             .arg(&key)
             .arg("last_seen")
@@ -123,14 +125,13 @@ async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> Stri
 
         if let Some(ts) = last_seen {
             if now.saturating_sub(ts) > 15 {
-                continue; // stale worker
+                continue;
             }
         } else {
-            continue; // no heartbeat at all
+            continue;
         }
 
-        // Score = negative queue length (shorter queue = higher score)
-        let worker_id = key.trim_start_matches("worker:");
+        let worker_id  = key.trim_start_matches("worker:");
         let queue_name = format!("queue:{}", worker_id);
         let queue_len: i64 = redis::cmd("LLEN")
             .arg(&queue_name)
@@ -148,17 +149,21 @@ async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> Stri
     best_queue
 }
 
-pub async fn run_build(build_id: String, req: BuildRequest, state: AppState) -> anyhow::Result<()> {
-    // 1. Scan all source files and build actions
-    let builder = ActionBuilder::new(state.cas_addr.clone());
+// ── Core build pipeline ───────────────────────────────────────────────────────
+
+pub async fn run_build(
+    build_id: String,
+    req:      BuildRequest,
+    state:    AppState,
+) -> anyhow::Result<()> {
+    // 1. Build the DAG from the pre-built actions the CLI already prepared.
+    //    No file I/O here — the scheduler never touches the filesystem.
     let mut graph = BuildGraph::new();
-    for source in &req.sources {
-        let scan = scan_dependencies(&PathBuf::from(source), &req.compiler, &req.flags).await?;
-        let action = builder.build(&scan.source, &scan.headers, &req.compiler, &req.flags).await?;
+    for action in req.actions {
         graph.add_action(action);
     }
 
-    // 2. Update total count
+    // 2. Record total action count for progress tracking
     if let Some(mut entry) = state.builds.get_mut(&build_id) {
         entry.total = graph.len() as i32;
     }
@@ -183,16 +188,15 @@ pub async fn run_build(build_id: String, req: BuildRequest, state: AppState) -> 
         }
 
         // Push job to Redis work queue
-        let job = serde_json::to_string(&DispatchJob { action, action_key: key })?;
+        let job   = serde_json::to_string(&DispatchJob { action, action_key: key })?;
         let queue = pick_worker_queue(&mut conn).await;
-        tracing::info!("dispatching to queue: {}", queue);
+        tracing::info!("dispatching action {} to queue: {}", action.id, queue);
+
         redis::cmd("RPUSH")
             .arg(&queue)
             .arg(&job)
             .query_async::<_, ()>(&mut conn)
             .await?;
-
-        tracing::info!("dispatched action {} key={}...", action.id, &key[..16]);
 
         // Wait for worker to signal completion via pub/sub
         wait_for_action(&action.id, &state.redis_url).await?;

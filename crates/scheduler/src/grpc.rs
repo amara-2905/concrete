@@ -3,7 +3,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use crate::buildfarm::scheduler_service_server::SchedulerService;
 use crate::buildfarm::{BuildEvent, BuildRequest, BuildResponse, WatchRequest};
-use crate::http::{AppState, BuildState};
+use crate::http::AppState;
 
 pub struct SchedulerServiceImpl {
     pub state: AppState,
@@ -13,22 +13,15 @@ pub struct SchedulerServiceImpl {
 impl SchedulerService for SchedulerServiceImpl {
     type WatchBuildStream = ReceiverStream<Result<BuildEvent, Status>>;
 
+    /// gRPC submit path — not used by the CLI (which submits over HTTP),
+    /// but kept so the proto service contract is fully implemented.
     async fn submit_build(
         &self,
-        req: Request<BuildRequest>,
+        _req: Request<BuildRequest>,
     ) -> Result<Response<BuildResponse>, Status> {
-        let req = req.into_inner();
-        let build_id = uuid::Uuid::new_v4().to_string();
-        self.state.builds.insert(build_id.clone(), BuildState::new());
-
-        let http_req = crate::http::BuildRequest {
-            sources:  req.sources,
-            compiler: req.compiler,
-            flags:    req.flags,
-        };
-        tokio::spawn(crate::http::run_build(build_id.clone(), http_req, self.state.clone()));
-
-        Ok(Response::new(BuildResponse { build_id }))
+        Err(Status::unimplemented(
+            "use the HTTP endpoint POST /builds to submit a build"
+        ))
     }
 
     async fn watch_build(

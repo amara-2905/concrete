@@ -8,6 +8,7 @@ use crate::buildfarm::{
     cas_service_server::CasService,
     Digest, DownloadChunk, ExistsResponse, UploadChunk,
 };
+use crate::{CAS_BLOBS_UPLOADED, CAS_BLOBS_DOWNLOADED, CAS_BYTES_STORED, CAS_UPLOAD_ERRORS};
 
 pub struct CasServiceImpl {
     pub store: BlobStore,
@@ -32,7 +33,13 @@ impl CasService for CasServiceImpl {
         let size = data.len() as u64;
 
         let hash = self.store.put(data).await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| {
+                CAS_UPLOAD_ERRORS.inc();                    // ← upload failed
+                Status::internal(e.to_string())
+            })?;
+
+        CAS_BLOBS_UPLOADED.inc();                           // ← blob stored
+        CAS_BYTES_STORED.add(size as f64);                  // ← track storage used
 
         tracing::info!("uploaded blob hash={} size={}", hash, size);
 
@@ -49,7 +56,11 @@ impl CasService for CasServiceImpl {
 
         let data = self.store.get(&hash).await
             .map_err(|_| Status::not_found(format!("blob not found: {}", hash)))?;
+
         tracing::info!("downloading blob hash={} size={}", hash, data.len());
+
+        CAS_BLOBS_DOWNLOADED.inc();                         // ← blob served
+
         let (tx, rx) = tokio::sync::mpsc::channel(32);
 
         tokio::spawn(async move {

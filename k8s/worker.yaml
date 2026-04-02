@@ -16,6 +16,8 @@ spec:
         - name: worker
           image: buildfarm/worker:latest
           imagePullPolicy: Never
+          ports:
+            - containerPort: 9090
           env:
             - name: REDIS_URL
               value: "redis://redis:6379"
@@ -35,9 +37,12 @@ apiVersion: v1
 kind: Service
 metadata:
   name: worker
+  labels:
+    monitored-by: prometheus
 spec:
   selector:
     app: worker
   ports:
-    - port: 8080
-      targetPort: 8080
+    - name: metrics
+      port: 9090
+      targetPort: 9090

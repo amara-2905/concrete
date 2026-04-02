@@ -18,9 +18,12 @@ spec:
           imagePullPolicy: Never
           ports:
             - containerPort: 50051
+            - containerPort: 9090
           env:
             - name: MINIO_URL
               value: "http://minio:9000"
+            - name: MINIO_BUCKET
+              value: "buildfarm"
             - name: MINIO_ACCESS_KEY
               value: "minioadmin"
             - name: MINIO_SECRET_KEY
@@ -30,9 +33,15 @@ apiVersion: v1
 kind: Service
 metadata:
   name: cas
+  labels:
+    monitored-by: prometheus
 spec:
   selector:
     app: cas
   ports:
-    - port: 50051
+    - name: grpc
+      port: 50051
       targetPort: 50051
+    - name: metrics
+      port: 9090
+      targetPort: 9090

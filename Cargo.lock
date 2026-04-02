@@ -270,10 +270,13 @@ name = "cas"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bytes",
  "common",
  "hex",
+ "lazy_static",
  "object_store",
+ "prometheus",
  "prost",
  "sha2",
  "tempfile",

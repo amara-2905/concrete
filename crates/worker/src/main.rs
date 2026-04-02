@@ -8,8 +8,14 @@ mod docker;
 mod execute;
 use execute::QueueJob;
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use prometheus::{register_counter, register_gauge, register_histogram, Counter, Gauge, Histogram};
 use lazy_static::lazy_static;
+
+// Tracks how many jobs are actively being compiled right now
+static ACTIVE_JOBS: AtomicU32 = AtomicU32::new(0);
+
+const MAX_SLOTS: u32 = 4; // tune to match CPU count on the pod
 
 lazy_static! {
     static ref CACHE_HITS: Counter =
@@ -36,15 +42,15 @@ async fn metrics_handler() -> impl axum::response::IntoResponse {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
-    let redis = redis::Client::open(
-        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into()),
-    )?;
+    let redis_url = std::env::var("REDIS_URL")
+        .unwrap_or_else(|_| "redis://localhost:6379".into());
+    
+    let redis = redis::Client::open(redis_url.clone())?;
     let mut conn = redis.get_multiplexed_async_connection().await?;
 
     let mut cas = CasServiceClient::connect(
         std::env::var("CAS_ADDR").unwrap_or_else(|_| "http://localhost:50051".into()),
-    )
-    .await?;
+    ).await?;
 
     // Spawn /metrics HTTP endpoint on port 9090
     let metrics_app = axum::Router::new()
@@ -55,16 +61,18 @@ async fn main() -> anyhow::Result<()> {
         axum::serve(listener, metrics_app).await.unwrap();
     });
 
-    // ── Worker heartbeat ──────────────────────────────────────────────────
-    // Reports this worker to Redis every 5s so the scheduler's
-    // load balancer can find active workers (CO2)
-    let worker_id = uuid::Uuid::new_v4().to_string();
-    let heartbeat_redis = redis::Client::open(
-        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into())
-    )?;
+    // ── Worker heartbeat ──────────────────────────────────────────────────────
+    // Reports max_slots + active job count every 5s.
+    // The scheduler's load balancer scores workers as (max_slots - active) — CO2.
+    let worker_id = std::env::var("WORKER_ID")
+        .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+    let personal_queue = format!("queue:{}", worker_id);
+    let heartbeat_key  = format!("worker:{}", worker_id);
+
+    let heartbeat_redis = redis::Client::open(redis_url.clone())?;
     let mut heartbeat_conn = heartbeat_redis
         .get_multiplexed_async_connection().await?;
-    let heartbeat_key = format!("worker:{}", worker_id);
+    let hb_key = heartbeat_key.clone();
 
     tokio::spawn(async move {
         loop {
@@ -73,15 +81,18 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap()
                 .as_secs();
 
+            let active = ACTIVE_JOBS.load(Ordering::Relaxed);
+
             redis::cmd("HSET")
-                .arg(&heartbeat_key)
-                .arg("last_seen")
-                .arg(now)
+                .arg(&hb_key)
+                .arg("last_seen").arg(now)
+                .arg("max_slots").arg(MAX_SLOTS)
+                .arg("active").arg(active)
                 .query_async::<_, ()>(&mut heartbeat_conn)
                 .await.ok();
 
             redis::cmd("EXPIRE")
-                .arg(&heartbeat_key)
+                .arg(&hb_key)
                 .arg(15)
                 .query_async::<_, ()>(&mut heartbeat_conn)
                 .await.ok();
@@ -89,22 +100,47 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
     });
-    // ─────────────────────────────────────────────────────────────────────
+    // ─────────────────────────────────────────────────────────────────────────
 
-    tracing::info!("worker started, waiting for jobs...");
+    tracing::info!("worker {} started, personal queue: {}", worker_id, personal_queue);
 
     loop {
-        let result: Option<String> = redis::cmd("BRPOPLPUSH")
-            .arg("work_queue")
+        // 1. Check personal queue first (non-blocking) — scheduler may have
+        //    routed a job directly to this worker via the load balancer
+        let payload: Option<String> = redis::cmd("RPOPLPUSH")
+            .arg(&personal_queue)
             .arg("processing_queue")
-            .arg(5)
             .query_async(&mut conn)
             .await?;
 
-        if let Some(payload) = result {
+        // 2. Fall back to global work_queue with a 5s block
+        let payload = match payload {
+            Some(p) => Some(p),
+            None => redis::cmd("BRPOPLPUSH")
+                .arg("work_queue")
+                .arg("processing_queue")
+                .arg(5)
+                .query_async(&mut conn)
+                .await?,
+        };
+
+        if let Some(payload) = payload {
             let job: QueueJob = serde_json::from_str(&payload)?;
             tracing::info!("received job id={} key={}", job.action.id, job.action_key);
 
+            // Record timestamp so watchdog can detect stale jobs (CO3)
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            redis::cmd("HSET")
+                .arg("job_timestamps")
+                .arg(&job.action.id)
+                .arg(now)
+                .query_async::<_, ()>(&mut conn)
+                .await?;
+
+            ACTIVE_JOBS.fetch_add(1, Ordering::Relaxed);
             let timer = BUILD_DURATION.start_timer();
 
             match execute::execute(&job.action, &job.action_key, &mut cas, &mut conn).await {
@@ -115,13 +151,20 @@ async fn main() -> anyhow::Result<()> {
                         .arg(&payload)
                         .query_async::<_, ()>(&mut conn)
                         .await?;
+                    redis::cmd("HDEL")
+                        .arg("job_timestamps")
+                        .arg(&job.action.id)
+                        .query_async::<_, ()>(&mut conn)
+                        .await?;
                     tracing::info!("action {} completed successfully", job.action.id);
                 }
                 Err(e) => {
                     tracing::error!("action {} failed: {}", job.action.id, e);
+                    // Leave in processing_queue — watchdog will recover it
                 }
             }
 
+            ACTIVE_JOBS.fetch_sub(1, Ordering::Relaxed);
             timer.observe_duration();
         }
     }

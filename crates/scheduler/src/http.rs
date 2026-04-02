@@ -1,4 +1,3 @@
-// crates/scheduler/src/http.rs
 use std::sync::Arc;
 use axum::{extract::State, response::IntoResponse, Json};
 use dashmap::DashMap;
@@ -7,6 +6,23 @@ use serde_json::json;
 use tokio_stream::StreamExt;
 use common::action::BuildAction;
 use crate::dag::BuildGraph;
+use lazy_static::lazy_static;
+use prometheus::{register_counter, register_gauge, register_histogram, Counter, Gauge, Histogram};
+
+// ── Metrics ───────────────────────────────────────────────────────────────────
+
+lazy_static! {
+    pub static ref CACHE_HITS: Counter =
+        register_counter!("build_cache_hits_total", "Cache hits").unwrap();
+    pub static ref CACHE_MISSES: Counter =
+        register_counter!("build_cache_misses_total", "Cache misses").unwrap();
+    pub static ref BUILD_DURATION: Histogram =
+        register_histogram!("build_duration_seconds", "End-to-end build time").unwrap();
+    pub static ref QUEUE_DEPTH: Gauge =
+        register_gauge!("work_queue_depth", "Current queue depth").unwrap();
+}
+
+// ── AppState ──────────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
 pub struct AppState {
@@ -42,10 +58,8 @@ impl AppState {
 
 // ── Request / response types ──────────────────────────────────────────────────
 
-/// The CLI now sends fully-built actions with file contents already uploaded
-/// to CAS. The scheduler never touches the filesystem — it only dispatches.
 #[derive(Debug, Clone, Deserialize)]
-pub struct BuildRequest {
+pub struct SubmitRequest {
     pub actions: Vec<BuildAction>,
 }
 
@@ -63,18 +77,17 @@ impl BuildState {
     }
 }
 
-// Must match worker's QueueJob struct exactly
 #[derive(Serialize)]
 struct DispatchJob<'a> {
     action:     &'a BuildAction,
     action_key: &'a str,
 }
 
-// ── Handlers ─────────────────────────────────────────────────────────────────
+// ── Handlers ──────────────────────────────────────────────────────────────────
 
 pub async fn submit_build(
     State(state): State<AppState>,
-    Json(req): Json<BuildRequest>,
+    Json(req): Json<SubmitRequest>,
 ) -> impl IntoResponse {
     let build_id = uuid::Uuid::new_v4().to_string();
     state.builds.insert(build_id.clone(), BuildState::new());
@@ -82,7 +95,7 @@ pub async fn submit_build(
     Json(json!({ "build_id": build_id }))
 }
 
-async fn process_build(build_id: String, req: BuildRequest, state: AppState) {
+async fn process_build(build_id: String, req: SubmitRequest, state: AppState) {
     if let Err(e) = run_build(build_id.clone(), req, state.clone()).await {
         tracing::error!("build {} failed: {}", build_id, e);
         if let Some(mut entry) = state.builds.get_mut(&build_id) {
@@ -93,9 +106,6 @@ async fn process_build(build_id: String, req: BuildRequest, state: AppState) {
 
 // ── Load balancer ─────────────────────────────────────────────────────────────
 
-/// Weighted least-connections load balancer (CO2).
-/// Finds the active worker with the shortest personal queue.
-/// Falls back to the global work_queue if no workers are heartbeating.
 async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> String {
     let keys: Vec<String> = redis::cmd("KEYS")
         .arg("worker:*")
@@ -113,36 +123,28 @@ async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> Stri
         .as_secs();
 
     let mut best_queue = "work_queue".to_string();
-    let mut best_score = i64::MIN;
+    let mut best_score: i64 = i64::MIN;
 
     for key in keys {
-        let last_seen: Option<u64> = redis::cmd("HGET")
+        let info: std::collections::HashMap<String, i64> = redis::cmd("HGETALL")
             .arg(&key)
-            .arg("last_seen")
             .query_async(conn)
             .await
-            .unwrap_or(None);
+            .unwrap_or_default();
 
-        if let Some(ts) = last_seen {
-            if now.saturating_sub(ts) > 15 {
-                continue;
-            }
-        } else {
+        let last_seen = *info.get("last_seen").unwrap_or(&0) as u64;
+        if now.saturating_sub(last_seen) > 15 {
             continue;
         }
 
-        let worker_id  = key.trim_start_matches("worker:");
-        let queue_name = format!("queue:{}", worker_id);
-        let queue_len: i64 = redis::cmd("LLEN")
-            .arg(&queue_name)
-            .query_async(conn)
-            .await
-            .unwrap_or(0);
+        let max_slots = *info.get("max_slots").unwrap_or(&0);
+        let active    = *info.get("active").unwrap_or(&0);
 
-        let score = -queue_len;
+        let score = max_slots - active;
         if score > best_score {
             best_score = score;
-            best_queue = queue_name;
+            let worker_id = key.trim_start_matches("worker:");
+            best_queue = format!("queue:{}", worker_id);
         }
     }
 
@@ -153,26 +155,24 @@ async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> Stri
 
 pub async fn run_build(
     build_id: String,
-    req:      BuildRequest,
+    req:      SubmitRequest,
     state:    AppState,
 ) -> anyhow::Result<()> {
-    // 1. Build the DAG from the pre-built actions the CLI already prepared.
-    //    No file I/O here — the scheduler never touches the filesystem.
+    // Start build timer
+    let build_start = std::time::Instant::now();
+
     let mut graph = BuildGraph::new();
     for action in req.actions {
         graph.add_action(action);
     }
 
-    // 2. Record total action count for progress tracking
     if let Some(mut entry) = state.builds.get_mut(&build_id) {
         entry.total = graph.len() as i32;
     }
 
-    // 3. Redis connection for cache check and dispatch
     let redis = redis::Client::open(state.redis_url.clone())?;
     let mut conn = redis.get_multiplexed_async_connection().await?;
 
-    // 4. For each action in topological order: cache-check or dispatch
     for action in graph.dispatch_order()? {
         let key = &action.action_key;
 
@@ -183,11 +183,15 @@ pub async fn run_build(
 
         if cached.is_some() {
             tracing::info!("cache hit for action {}", action.id);
+            CACHE_HITS.inc();                               // ← cache hit
             state.record_hit(&build_id, &action.id);
             continue;
         }
 
-        // Push job to Redis work queue
+        // Cache miss — dispatch to worker
+        CACHE_MISSES.inc();                                 // ← cache miss
+        QUEUE_DEPTH.inc();                                  // ← job entered queue
+
         let job   = serde_json::to_string(&DispatchJob { action, action_key: key })?;
         let queue = pick_worker_queue(&mut conn).await;
         tracing::info!("dispatching action {} to queue: {}", action.id, queue);
@@ -198,12 +202,16 @@ pub async fn run_build(
             .query_async::<_, ()>(&mut conn)
             .await?;
 
-        // Wait for worker to signal completion via pub/sub
         wait_for_action(&action.id, &state.redis_url).await?;
+        QUEUE_DEPTH.dec();                                  // ← job left queue
         state.record_complete(&build_id, &action.id);
     }
 
     state.mark_success(&build_id);
+
+    // Record total build duration
+    BUILD_DURATION.observe(build_start.elapsed().as_secs_f64()); // ← build time
+
     tracing::info!("build {} completed", build_id);
     Ok(())
 }

@@ -1,19 +1,12 @@
-// crates/worker/src/execute.rs
-use serde::{Serialize, Deserialize};
+use serde::Deserialize;
 use walkdir::WalkDir;
 use tonic::transport::Channel;
-use common::action::BuildAction;
+use common::action::{BuildAction, OutputFile};
 use common::digest::FileDigest;
 use crate::buildfarm::cas_service_client::CasServiceClient;
 use crate::buildfarm::UploadChunk;
 use crate::cas_client::fetch_inputs;
 use crate::docker::run_action;
-
-#[derive(Serialize, Deserialize)]
-pub struct OutputFile {
-    pub path:   String,
-    pub digest: FileDigest,
-}
 
 // The scheduler pushes this struct as JSON onto the work queue
 #[derive(Deserialize)]
@@ -79,7 +72,7 @@ pub async fn execute(
         .arg("ok")
         .query_async::<_, ()>(redis_conn).await?;
 
-    // Cleanup
+    // Cleanup temp dirs
     tokio::fs::remove_dir_all(&sandbox).await.ok();
     tokio::fs::remove_dir_all(&output_dir).await.ok();
 

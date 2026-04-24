@@ -361,21 +361,18 @@ name = "cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
- "common",
- "hex",
  "indicatif",
  "prost",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "tokio-stream",
  "tonic",
  "tonic-build",
  "tracing",
- "uuid",
  "walkdir",
 ]
 
@@ -2136,6 +2133,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "common",
  "dashmap",
@@ -2148,6 +2146,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",

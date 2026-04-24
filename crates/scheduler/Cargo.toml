@@ -24,6 +24,8 @@ bytes.workspace              = true
 walkdir.workspace            = true
 prometheus.workspace         = true
 lazy_static.workspace        = true
+tempfile.workspace           = true
+base64             = "0.22"
 common = { path = "../common" }
 
 [build-dependencies]

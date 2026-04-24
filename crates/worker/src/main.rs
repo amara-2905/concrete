@@ -12,10 +12,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use prometheus::{register_counter, register_gauge, register_histogram, Counter, Gauge, Histogram};
 use lazy_static::lazy_static;
 
-// Tracks how many jobs are actively being compiled right now
 static ACTIVE_JOBS: AtomicU32 = AtomicU32::new(0);
-
-const MAX_SLOTS: u32 = 4; // tune to match CPU count on the pod
+const MAX_SLOTS: u32 = 4;
 
 lazy_static! {
     static ref CACHE_HITS: Counter =
@@ -44,15 +42,41 @@ async fn main() -> anyhow::Result<()> {
 
     let redis_url = std::env::var("REDIS_URL")
         .unwrap_or_else(|_| "redis://localhost:6379".into());
-    
+    let cas_addr = std::env::var("CAS_ADDR")
+        .unwrap_or_else(|_| "http://localhost:50051".into());
+
+    // ── Redis connection with retry ───────────────────────────────────────────
     let redis = redis::Client::open(redis_url.clone())?;
-    let mut conn = redis.get_multiplexed_async_connection().await?;
+    let mut conn = {
+        let mut c = None;
+        for i in 1..=10 {
+            match redis.get_multiplexed_async_connection().await {
+                Ok(conn) => { c = Some(conn); break; }
+                Err(e) => {
+                    tracing::warn!("redis connect attempt {}/10 failed: {}", i, e);
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
+            }
+        }
+        c.ok_or_else(|| anyhow::anyhow!("failed to connect to redis after 10 attempts"))?
+    };
 
-    let mut cas = CasServiceClient::connect(
-        std::env::var("CAS_ADDR").unwrap_or_else(|_| "http://localhost:50051".into()),
-    ).await?;
+    // ── CAS connection with retry ─────────────────────────────────────────────
+    let mut cas = {
+        let mut c = None;
+        for i in 1..=10 {
+            match CasServiceClient::connect(cas_addr.clone()).await {
+                Ok(client) => { c = Some(client); break; }
+                Err(e) => {
+                    tracing::warn!("cas connect attempt {}/10 failed: {}", i, e);
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
+            }
+        }
+        c.ok_or_else(|| anyhow::anyhow!("failed to connect to CAS after 10 attempts"))?
+    };
 
-    // Spawn /metrics HTTP endpoint on port 9090
+    // ── Metrics server ────────────────────────────────────────────────────────
     let metrics_app = axum::Router::new()
         .route("/metrics", axum::routing::get(metrics_handler));
     let metrics_addr = "0.0.0.0:9090".parse::<std::net::SocketAddr>()?;
@@ -62,16 +86,25 @@ async fn main() -> anyhow::Result<()> {
     });
 
     // ── Worker heartbeat ──────────────────────────────────────────────────────
-    // Reports max_slots + active job count every 5s.
-    // The scheduler's load balancer scores workers as (max_slots - active) — CO2.
     let worker_id = std::env::var("WORKER_ID")
         .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
     let personal_queue = format!("queue:{}", worker_id);
     let heartbeat_key  = format!("worker:{}", worker_id);
 
     let heartbeat_redis = redis::Client::open(redis_url.clone())?;
-    let mut heartbeat_conn = heartbeat_redis
-        .get_multiplexed_async_connection().await?;
+    let mut heartbeat_conn = {
+        let mut c = None;
+        for i in 1..=10 {
+            match heartbeat_redis.get_multiplexed_async_connection().await {
+                Ok(conn) => { c = Some(conn); break; }
+                Err(e) => {
+                    tracing::warn!("heartbeat redis connect attempt {}/10 failed: {}", i, e);
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
+            }
+        }
+        c.ok_or_else(|| anyhow::anyhow!("failed to connect heartbeat redis after 10 attempts"))?
+    };
     let hb_key = heartbeat_key.clone();
 
     tokio::spawn(async move {
@@ -100,20 +133,16 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
     });
-    // ─────────────────────────────────────────────────────────────────────────
 
     tracing::info!("worker {} started, personal queue: {}", worker_id, personal_queue);
 
     loop {
-        // 1. Check personal queue first (non-blocking) — scheduler may have
-        //    routed a job directly to this worker via the load balancer
         let payload: Option<String> = redis::cmd("RPOPLPUSH")
             .arg(&personal_queue)
             .arg("processing_queue")
             .query_async(&mut conn)
             .await?;
 
-        // 2. Fall back to global work_queue with a 5s block
         let payload = match payload {
             Some(p) => Some(p),
             None => redis::cmd("BRPOPLPUSH")
@@ -128,7 +157,6 @@ async fn main() -> anyhow::Result<()> {
             let job: QueueJob = serde_json::from_str(&payload)?;
             tracing::info!("received job id={} key={}", job.action.id, job.action_key);
 
-            // Record timestamp so watchdog can detect stale jobs (CO3)
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -160,7 +188,46 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Err(e) => {
                     tracing::error!("action {} failed: {}", job.action.id, e);
-                    // Leave in processing_queue — watchdog will recover it
+
+                    if let Err(err) = redis::cmd("LREM")
+                        .arg("processing_queue")
+                        .arg(1)
+                        .arg(&payload)
+                        .query_async::<_, ()>(&mut conn)
+                        .await
+                    {
+                        tracing::warn!(
+                            "failed to remove failed action {} from processing queue: {}",
+                            job.action.id,
+                            err
+                        );
+                    }
+
+                    if let Err(err) = redis::cmd("HDEL")
+                        .arg("job_timestamps")
+                        .arg(&job.action.id)
+                        .query_async::<_, ()>(&mut conn)
+                        .await
+                    {
+                        tracing::warn!(
+                            "failed to clear timestamp for failed action {}: {}",
+                            job.action.id,
+                            err
+                        );
+                    }
+
+                    if let Err(err) = redis::cmd("PUBLISH")
+                        .arg(format!("done:{}", job.action.id))
+                        .arg(format!("error: {}", e))
+                        .query_async::<_, ()>(&mut conn)
+                        .await
+                    {
+                        tracing::warn!(
+                            "failed to publish failure for action {}: {}",
+                            job.action.id,
+                            err
+                        );
+                    }
                 }
             }
 

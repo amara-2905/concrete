@@ -1,4 +1,3 @@
 /target/
 .cargo
 /cas-data
-*.txt

@@ -53,8 +53,13 @@ pub async fn execute(
         if !entry.file_type().is_file() { continue; }
         let data   = tokio::fs::read(entry.path()).await?;
         let digest = upload_streaming(cas, data).await?;
+        let rel_path = entry.path()
+            .strip_prefix(&output_dir)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
         outputs.push(OutputFile {
-            path: entry.file_name().to_string_lossy().into(),
+            path: rel_path,
             digest,
         });
     }

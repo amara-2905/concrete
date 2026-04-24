@@ -7,7 +7,7 @@ COPY . .
 RUN cargo build --release --bin scheduler
 
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y ca-certificates \
+RUN apt-get update && apt-get install -y ca-certificates g++ \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /build/target/release/scheduler /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/scheduler"]

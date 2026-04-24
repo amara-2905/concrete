@@ -25,6 +25,8 @@ spec:
               value: "http://cas:50051"
             - name: TOOLCHAIN_IMAGE
               value: "gcc:13"
+            - name: RUST_LOG
+              value: "info"
           volumeMounts:
             - name: docker-sock
               mountPath: /var/run/docker.sock

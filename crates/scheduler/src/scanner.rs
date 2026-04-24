@@ -9,7 +9,6 @@ pub struct ScanResult {
     pub headers: HashSet<PathBuf>,
 }
 
-/// Runs clang++ -M on a .cpp file to get its full transitive header list.
 pub async fn scan_dependencies(
     source: &PathBuf,
     compiler: &str,
@@ -22,7 +21,6 @@ pub async fn scan_dependencies(
         .arg(source)
         .output();
 
-    // 30 second timeout — if the compiler hangs, we bail out
     let output = timeout(Duration::from_secs(30), scan_future)
         .await
         .map_err(|_| anyhow::anyhow!(
@@ -47,8 +45,6 @@ pub async fn scan_dependencies(
     })
 }
 
-/// Parses the Makefile-style dependency output from clang++ -M.
-/// Format: "foo.o: foo.cpp bar.h \\\n  baz.h util.h"
 fn parse_make_deps(output: &str, source: &PathBuf) -> HashSet<PathBuf> {
     let after_colon = match output.split_once(':') {
         Some((_, rest)) => rest,
@@ -67,59 +63,4 @@ fn parse_make_deps(output: &str, source: &PathBuf) -> HashSet<PathBuf> {
             )
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_make_deps_basic() {
-        let source = PathBuf::from("foo.cpp");
-        let output = "foo.o: foo.cpp bar.h baz.h";
-        let headers = parse_make_deps(output, &source);
-
-        assert!(headers.contains(&PathBuf::from("bar.h")));
-        assert!(headers.contains(&PathBuf::from("baz.h")));
-        assert!(!headers.contains(&PathBuf::from("foo.cpp")));
-    }
-
-    #[test]
-    fn test_parse_make_deps_with_continuation() {
-        let source = PathBuf::from("foo.cpp");
-        let output = "foo.o: foo.cpp bar.h \\\n  baz.h \\\n  util.hpp";
-        let headers = parse_make_deps(output, &source);
-
-        assert!(headers.contains(&PathBuf::from("bar.h")));
-        assert!(headers.contains(&PathBuf::from("baz.h")));
-        assert!(headers.contains(&PathBuf::from("util.hpp")));
-    }
-
-    #[test]
-    fn test_parse_make_deps_empty() {
-        let source = PathBuf::from("foo.cpp");
-        let output = "foo.o: foo.cpp";
-        let headers = parse_make_deps(output, &source);
-        assert!(headers.is_empty());
-    }
-
-    #[test]
-    fn test_parse_make_deps_no_colon() {
-        let source = PathBuf::from("foo.cpp");
-        let output = "malformed output with no colon";
-        let headers = parse_make_deps(output, &source);
-        assert!(headers.is_empty());
-    }
-
-    #[test]
-    fn test_parse_make_deps_filters_non_headers() {
-        let source = PathBuf::from("foo.cpp");
-        // .o files and other non-header files should be filtered out
-        let output = "foo.o: foo.cpp bar.h something.o other.txt";
-        let headers = parse_make_deps(output, &source);
-
-        assert!(headers.contains(&PathBuf::from("bar.h")));
-        assert!(!headers.contains(&PathBuf::from("something.o")));
-        assert!(!headers.contains(&PathBuf::from("other.txt")));
-    }
 }

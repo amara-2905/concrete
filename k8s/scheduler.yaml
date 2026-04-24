@@ -25,6 +25,8 @@ spec:
               value: "redis://redis:6379"
             - name: CAS_ADDR
               value: "http://cas:50051"
+            - name: RUST_LOG
+              value: "info"
 ---
 apiVersion: v1
 kind: Service

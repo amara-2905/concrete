@@ -1,6 +1,7 @@
 mod dag;
 mod http;
 mod grpc;
+mod scanner;
 mod action_builder;
 mod watchdog;
 
@@ -42,7 +43,19 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Watchdog task ─────────────────────────────────────────────────────────
     let watchdog_redis = redis::Client::open(redis_url.clone())?;
-    let watchdog_conn  = watchdog_redis.get_multiplexed_async_connection().await?;
+    let watchdog_conn = {
+        let mut conn = None;
+        for i in 1..=10 {
+            match watchdog_redis.get_multiplexed_async_connection().await {
+                Ok(c) => { conn = Some(c); break; }
+                Err(e) => {
+                    tracing::warn!("redis connect attempt {}/10 failed: {}", i, e);
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
+            }
+        }
+        conn.ok_or_else(|| anyhow::anyhow!("failed to connect to redis after 10 attempts"))?
+    };
     tokio::spawn(watchdog::run_watchdog(watchdog_conn));
 
     // ── Metrics server on :9090 (scraped by Prometheus) ───────────────────────

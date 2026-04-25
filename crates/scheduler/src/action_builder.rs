@@ -1,9 +1,12 @@
 use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use common::action::{BuildAction, InputFile};
 use common::digest::FileDigest;
 use crate::buildfarm::cas_service_client::CasServiceClient;
 use crate::buildfarm::{Digest, UploadChunk};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_stream::iter;
 
 pub struct ActionBuilder {
@@ -23,19 +26,17 @@ impl ActionBuilder {
         flags: &[String],
         tmp_root: &Path,   // ← new: the temp dir root to strip from paths
     ) -> anyhow::Result<BuildAction> {
-
-        let mut cas = CasServiceClient::connect(self.cas_addr.clone()).await?;
-
         let mut all_files: Vec<PathBuf> = std::iter::once(source.clone())
             .chain(headers.iter().cloned())
             .collect();
         all_files.sort();
 
         let mut inputs: Vec<InputFile> = Vec::new();
+        let mut upload_jobs: Vec<(String, Vec<u8>)> = Vec::new();
         for path in &all_files {
             let data = tokio::fs::read(path).await?;
             let digest = FileDigest::of(&data);
-            self.upload_to_cas(&mut cas, &data, &digest.hash).await?;
+            upload_jobs.push((digest.hash.clone(), data));
 
             let rel = path.strip_prefix(tmp_root)
                 .unwrap_or(path)
@@ -43,6 +44,25 @@ impl ActionBuilder {
                 .replace('\\', "/");
 
             inputs.push(InputFile { path: rel, digest });
+        }
+
+        // Upload all CAS blobs concurrently with a bounded in-flight limit.
+        let max_parallel_uploads = 8usize;
+        let semaphore = Arc::new(Semaphore::new(max_parallel_uploads));
+        let mut tasks = JoinSet::new();
+        for (hash, data) in upload_jobs {
+            let cas_addr = self.cas_addr.clone();
+            let semaphore = Arc::clone(&semaphore);
+            tasks.spawn(async move {
+                let _permit = semaphore.acquire_owned().await?;
+                Self::upload_blob(cas_addr, data, hash).await
+            });
+        }
+
+        while let Some(task_result) = tasks.join_next().await {
+            let upload_result = task_result
+                .map_err(|e| anyhow::anyhow!("CAS upload task failed: {e}"))?;
+            upload_result?;
         }
 
         let source_rel = source
@@ -78,8 +98,12 @@ impl ActionBuilder {
         })
     }
 
+    async fn upload_blob(cas_addr: String, data: Vec<u8>, hash: String) -> anyhow::Result<()> {
+        let mut client = CasServiceClient::connect(cas_addr).await?;
+        Self::upload_to_cas(&mut client, &data, &hash).await
+    }
+
     async fn upload_to_cas(
-        &self,
         client: &mut CasServiceClient<tonic::transport::Channel>,
         data: &[u8],
         hash: &str,

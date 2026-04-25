@@ -21,6 +21,7 @@ use crate::buildfarm::Digest;
 use lazy_static::lazy_static;
 use prometheus::{register_counter, register_gauge, register_histogram, Counter, Gauge, Histogram};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 lazy_static! {
     pub static ref CACHE_HITS: Counter =
@@ -364,6 +365,92 @@ async fn execute_action(
     })
 }
 
+async fn execute_graph_actions(
+    graph: BuildGraph,
+    redis_url: String,
+    max_parallelism: usize,
+    state: &AppState,
+    build_id: &str,
+) -> anyhow::Result<Vec<OutputFile>> {
+    let mut plan = graph.into_execution_plan()?;
+    if plan.actions.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let parallelism = std::cmp::max(1, max_parallelism);
+    let semaphore = Arc::new(Semaphore::new(parallelism));
+    let mut ready = Vec::new();
+    for (node, degree) in &plan.indegree {
+        if *degree == 0 {
+            ready.push(*node);
+        }
+    }
+
+    let total = plan.actions.len();
+    let mut completed = 0usize;
+    let mut in_flight = 0usize;
+    let mut join_set = JoinSet::new();
+    let mut outputs = Vec::new();
+
+    loop {
+        while in_flight < parallelism && !ready.is_empty() {
+            let node = ready.pop().expect("ready queue is checked non-empty");
+            let action = plan.actions.remove(&node)
+                .ok_or_else(|| anyhow::anyhow!("missing action node during dispatch"))?;
+            let permit = semaphore.clone().acquire_owned().await?;
+            let redis_url = redis_url.clone();
+
+            join_set.spawn(async move {
+                let _permit = permit;
+                let action_id = action.id.clone();
+                let result = execute_action(action, redis_url).await;
+                (node, action_id, result)
+            });
+            in_flight += 1;
+        }
+
+        if in_flight == 0 {
+            if completed == total {
+                break;
+            }
+            anyhow::bail!("build graph has unresolved dependencies; no runnable actions left");
+        }
+
+        let joined = join_set
+            .join_next()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("dispatcher lost in-flight action task"))?;
+        in_flight -= 1;
+
+        let (node, action_id, result) = joined
+            .map_err(|e| anyhow::anyhow!("action task panicked: {e}"))?;
+        let result = result?;
+
+        if result.cache_hit {
+            CACHE_HITS.inc();
+            state.record_hit(build_id, &action_id);
+        } else {
+            state.record_complete(build_id, &action_id);
+        }
+        outputs.extend(result.outputs);
+        completed += 1;
+
+        if let Some(dependents) = plan.dependents.get(&node) {
+            for dependent in dependents {
+                let degree = plan.indegree
+                    .get_mut(dependent)
+                    .ok_or_else(|| anyhow::anyhow!("missing indegree for dependent action"))?;
+                *degree = degree.saturating_sub(1);
+                if *degree == 0 {
+                    ready.push(*dependent);
+                }
+            }
+        }
+    }
+
+    Ok(outputs)
+}
+
 fn make_link_action(compiler: &str, objects: Vec<OutputFile>) -> BuildAction {
     let mut inputs: Vec<InputFile> = objects
         .iter()
@@ -441,45 +528,18 @@ pub async fn run_build(build_id: String,req:      BuildRequest,state:    AppStat
         graph.add_action(action);
     }
 
-    let compile_actions: Vec<BuildAction> = graph
-        .dispatch_order()?
-        .into_iter()
-        .cloned()
-        .collect();
-
     if let Some(mut entry) = state.builds.get_mut(&build_id) {
-        entry.total = (compile_actions.len() + 1) as i32;
+        entry.total = (graph.len() + 1) as i32;
     }
 
-    let compile_parallelism = std::cmp::max(1, std::cmp::min(16, compile_actions.len()));
-    let semaphore = Arc::new(Semaphore::new(compile_parallelism));
-    let mut handles = Vec::with_capacity(compile_actions.len());
-
-    for action in compile_actions {
-        let permit = semaphore.clone().acquire_owned().await?;
-        let redis_url = state.redis_url.clone();
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            let action_id = action.id.clone();
-            let result = execute_action(action, redis_url).await;
-            (action_id, result)
-        }));
-    }
-
-    let mut all_object_outputs = Vec::new();
-    for handle in handles {
-        let (action_id, result) = handle.await?;
-        let result = result?;
-
-        if result.cache_hit {
-            CACHE_HITS.inc();
-            state.record_hit(&build_id, &action_id);
-        } else {
-            state.record_complete(&build_id, &action_id);
-        }
-
-        all_object_outputs.extend(result.outputs);
-    }
+    let compile_parallelism = std::cmp::max(1, std::cmp::min(16, graph.len()));
+    let all_object_outputs = execute_graph_actions(
+        graph,
+        state.redis_url.clone(),
+        compile_parallelism,
+        &state,
+        &build_id,
+    ).await?;
 
     if all_object_outputs.is_empty() {
         anyhow::bail!("compile stage produced no object outputs");

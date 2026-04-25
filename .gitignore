@@ -2,3 +2,4 @@
 .cargo
 /cas-data
 /buildfarm-out
+test-project*

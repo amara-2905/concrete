@@ -4,7 +4,7 @@ use tonic::transport::Channel;
 use common::action::{BuildAction, OutputFile};
 use common::digest::FileDigest;
 use crate::buildfarm::cas_service_client::CasServiceClient;
-use crate::buildfarm::UploadChunk;
+use crate::buildfarm::{Compression, UploadChunk};
 use crate::cas_client::fetch_inputs;
 use crate::docker::run_action;
 
@@ -13,16 +13,22 @@ use crate::docker::run_action;
 pub struct QueueJob {
     pub action:     BuildAction,
     pub action_key: String,
+    pub queue:      String,
 }
 
 async fn upload_streaming(
     cas: &mut CasServiceClient<Channel>,
     data: Vec<u8>,
 ) -> anyhow::Result<FileDigest> {
-    let chunks: Vec<UploadChunk> = data
-        .chunks(65536)
-        .map(|c| UploadChunk { data: c.to_vec() })
-        .collect();
+    let mut chunks: Vec<UploadChunk> = Vec::new();
+    for c in data.chunks(65536) {
+        let encoded = zstd::stream::encode_all(std::io::Cursor::new(c), 1)?;
+        chunks.push(UploadChunk {
+            data: encoded,
+            compression: Compression::Zstd as i32,
+            original_size: c.len() as u64,
+        });
+    }
     let digest = cas.upload(tokio_stream::iter(chunks)).await?.into_inner();
     Ok(FileDigest { hash: digest.hash, size: digest.size })
 }
@@ -44,6 +50,10 @@ pub async fn execute(
     // 2. Run compiler inside Docker
     let result = run_action(action, &sandbox, &output_dir).await?;
     if result.exit_code != 0 {
+        redis::cmd("PUBLISH")
+            .arg(format!("done:{}", action.id))
+            .arg(format!("error:{}", result.logs))
+            .query_async::<_, ()>(redis_conn).await?;
         anyhow::bail!("compile failed (exit {}): {}", result.exit_code, result.logs);
     }
 

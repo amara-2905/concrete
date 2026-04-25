@@ -17,7 +17,7 @@ use crate::dag::BuildGraph;
 use crate::scanner::scan_dependencies;
 use crate::action_builder::{compute_action_key, ActionBuilder};
 use crate::buildfarm::cas_service_client::CasServiceClient;
-use crate::buildfarm::Digest;
+use crate::buildfarm::{Compression, Digest};
 use lazy_static::lazy_static;
 use prometheus::{register_counter, register_gauge, register_histogram, Counter, Gauge, Histogram};
 use tokio::sync::Semaphore;
@@ -106,6 +106,7 @@ impl BuildState {
 struct DispatchJob {
     action:     BuildAction,
     action_key: String,
+    queue:      String,
 }
 
 #[derive(Debug, Serialize)]
@@ -187,6 +188,7 @@ pub async fn download_artifact(
         .download(Digest {
             hash: artifact.digest.hash,
             size: artifact.digest.size,
+            compression: Compression::Zstd as i32,
         })
         .await
     {
@@ -203,7 +205,27 @@ pub async fn download_artifact(
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         match chunk {
-            Ok(c) => bytes.extend_from_slice(&c.data),
+            Ok(c) => {
+                let compression = Compression::try_from(c.compression)
+                    .unwrap_or(Compression::Identity);
+                match compression {
+                    Compression::Identity => bytes.extend_from_slice(&c.data),
+                    Compression::Zstd => {
+                        let decoded = zstd::stream::decode_all(std::io::Cursor::new(c.data))
+                            .map_err(|e| anyhow::anyhow!("failed to decode CAS zstd chunk: {}", e));
+                        match decoded {
+                            Ok(decoded) => bytes.extend_from_slice(&decoded),
+                            Err(e) => {
+                                return (
+                                    StatusCode::BAD_GATEWAY,
+                                    Json(json!({"error": e.to_string()})),
+                                )
+                                    .into_response();
+                            }
+                        }
+                    }
+                }
+            }
             Err(e) => {
                 return (
                     StatusCode::BAD_GATEWAY,
@@ -226,77 +248,13 @@ pub async fn download_artifact(
     (StatusCode::OK, headers, bytes).into_response()
 }
 
-async fn list_worker_keys(conn: &mut redis::aio::MultiplexedConnection) -> Vec<String> {
-    let mut cursor: u64 = 0;
-    let mut keys = Vec::new();
-
-    loop {
-        let reply: Result<(u64, Vec<String>), _> = redis::cmd("SCAN")
-            .arg(cursor)
-            .arg("MATCH")
-            .arg("worker:*")
-            .arg("COUNT")
-            .arg(100)
-            .query_async(conn)
-            .await;
-
-        match reply {
-            Ok((next, mut batch)) => {
-                keys.append(&mut batch);
-                cursor = next;
-                if cursor == 0 {
-                    break;
-                }
-            }
-            Err(e) => {
-                tracing::warn!("SCAN worker:* failed: {}", e);
-                break;
-            }
-        }
+fn queue_for_action(action: &BuildAction) -> &'static str {
+    let is_compile = action.command.iter().any(|arg| arg == "-c");
+    if is_compile {
+        "compile_queue"
+    } else {
+        "link_queue"
     }
-
-    keys
-}
-
-async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> String {
-    let keys = list_worker_keys(conn).await;
-
-    if keys.is_empty() {
-        return "work_queue".to_string();
-    }
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    let mut best_queue = "work_queue".to_string();
-    let mut best_score: i64 = i64::MIN;
-
-    for key in keys {
-        let info: std::collections::HashMap<String, i64> = redis::cmd("HGETALL")
-            .arg(&key)
-            .query_async(conn)
-            .await
-            .unwrap_or_default();
-
-        let last_seen = *info.get("last_seen").unwrap_or(&0) as u64;
-        if now.saturating_sub(last_seen) > 15 {
-            continue;
-        }
-
-        let max_slots = *info.get("max_slots").unwrap_or(&0);
-        let active    = *info.get("active").unwrap_or(&0);
-
-        let score = max_slots - active;
-        if score > best_score {
-            best_score = score;
-            let worker_id = key.trim_start_matches("worker:");
-            best_queue = format!("queue:{}", worker_id);
-        }
-    }
-
-    best_queue
 }
 
 #[derive(Debug)]
@@ -328,10 +286,11 @@ async fn execute_action(
     CACHE_MISSES.inc();
     QUEUE_DEPTH.inc();
 
-    let queue = pick_worker_queue(&mut conn).await;
+    let queue = queue_for_action(&action).to_string();
     let job = serde_json::to_string(&DispatchJob {
         action: action.clone(),
         action_key: action.action_key.clone(),
+        queue: queue.clone(),
     })?;
 
     redis::cmd("RPUSH")
@@ -455,7 +414,7 @@ fn make_link_action(compiler: &str, objects: Vec<OutputFile>) -> BuildAction {
     let mut inputs: Vec<InputFile> = objects
         .iter()
         .map(|o| InputFile {
-            path: format!("objs/{}", o.path),
+            path: o.path.clone(),
             digest: FileDigest {
                 hash: o.digest.hash.clone(),
                 size: o.digest.size,
@@ -467,7 +426,7 @@ fn make_link_action(compiler: &str, objects: Vec<OutputFile>) -> BuildAction {
     let mut command = Vec::new();
     command.push(compiler.to_string());
     for input in &inputs {
-        command.push(input.path.clone());
+        command.push(format!("/workspace/{}", input.path));
     }
     command.push("-o".to_string());
     command.push("/outputs/app".to_string());

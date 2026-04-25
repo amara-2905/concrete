@@ -4,7 +4,7 @@ use std::sync::Arc;
 use common::action::{BuildAction, InputFile};
 use common::digest::FileDigest;
 use crate::buildfarm::cas_service_client::CasServiceClient;
-use crate::buildfarm::{Digest, UploadChunk};
+use crate::buildfarm::{Compression, Digest, UploadChunk};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_stream::iter;
@@ -111,6 +111,7 @@ impl ActionBuilder {
         let exists = client.exists(Digest {
             hash: hash.to_string(),
             size: data.len() as u64,
+            compression: Compression::Identity as i32,
         }).await?.into_inner().exists;
 
         if exists {
@@ -118,10 +119,15 @@ impl ActionBuilder {
             return Ok(());
         }
 
-        let chunks: Vec<UploadChunk> = data
-            .chunks(65536)
-            .map(|c| UploadChunk { data: c.to_vec() })
-            .collect();
+        let mut chunks: Vec<UploadChunk> = Vec::new();
+        for c in data.chunks(65536) {
+            let encoded = zstd::stream::encode_all(std::io::Cursor::new(c), 1)?;
+            chunks.push(UploadChunk {
+                data: encoded,
+                compression: Compression::Zstd as i32,
+                original_size: c.len() as u64,
+            });
+        }
 
         client.upload(iter(chunks)).await?;
         tracing::debug!("uploaded blob to CAS hash={}", hash);

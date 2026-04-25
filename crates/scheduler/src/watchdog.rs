@@ -37,6 +37,7 @@ pub async fn run_watchdog(mut conn: redis::aio::MultiplexedConnection) {
                 Some(id) => id.to_string(),
                 None => continue,
             };
+            let queue = action["queue"].as_str().unwrap_or("compile_queue").to_string();
 
             let started: Option<u64> = redis::cmd("HGET")
                 .arg("job_timestamps")
@@ -67,7 +68,7 @@ pub async fn run_watchdog(mut conn: redis::aio::MultiplexedConnection) {
                         .await.ok();
 
                     redis::cmd("RPUSH")
-                        .arg("work_queue")
+                        .arg(&queue)
                         .arg(&payload)
                         .query_async::<_, ()>(&mut conn)
                         .await.ok();
@@ -76,8 +77,10 @@ pub async fn run_watchdog(mut conn: redis::aio::MultiplexedConnection) {
                     JOBS_RECOVERED.inc();
 
                     tracing::warn!(
-                        "watchdog: re-queued stale job action_id={} (>{}s)",
-                        action_id, JOB_TIMEOUT_SECS
+                        "watchdog: re-queued stale job action_id={} queue={} (>{}s)",
+                        action_id,
+                        queue,
+                        JOB_TIMEOUT_SECS
                     );
                 }
             }

@@ -1,16 +1,18 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: worker
+  name: worker-compile
 spec:
   replicas: 1
   selector:
     matchLabels:
       app: worker
+      role: compile
   template:
     metadata:
       labels:
         app: worker
+        role: compile
     spec:
       containers:
         - name: worker
@@ -24,16 +26,89 @@ spec:
             - name: CAS_ADDR
               value: "http://cas:50051"
             - name: TOOLCHAIN_IMAGE
-              value: "gcc:13"
+              value: "buildfarm/toolchain:latest"
+            - name: WORKER_ROLE
+              value: "compile"
+            - name: WORKER_MAX_SLOTS
+              value: "6"
             - name: RUST_LOG
               value: "info"
+          resources:
+            requests:
+              cpu: "300m"
+              memory: "256Mi"
+            limits:
+              cpu: "1500m"
+              memory: "1Gi"
           volumeMounts:
             - name: docker-sock
               mountPath: /var/run/docker.sock
+            - name: ccache-host
+              mountPath: /var/lib/buildfarm-ccache
       volumes:
         - name: docker-sock
           hostPath:
             path: /var/run/docker.sock
+        - name: ccache-host
+          hostPath:
+            path: /var/lib/buildfarm-ccache
+            type: DirectoryOrCreate
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-link
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: worker
+      role: link
+  template:
+    metadata:
+      labels:
+        app: worker
+        role: link
+    spec:
+      containers:
+        - name: worker
+          image: buildfarm/worker:latest
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 9090
+          env:
+            - name: REDIS_URL
+              value: "redis://redis:6379"
+            - name: CAS_ADDR
+              value: "http://cas:50051"
+            - name: TOOLCHAIN_IMAGE
+              value: "buildfarm/toolchain:latest"
+            - name: WORKER_ROLE
+              value: "link"
+            - name: WORKER_MAX_SLOTS
+              value: "2"
+            - name: RUST_LOG
+              value: "info"
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "1Gi"
+            limits:
+              cpu: "3000m"
+              memory: "3Gi"
+          volumeMounts:
+            - name: docker-sock
+              mountPath: /var/run/docker.sock
+            - name: ccache-host
+              mountPath: /var/lib/buildfarm-ccache
+      volumes:
+        - name: docker-sock
+          hostPath:
+            path: /var/run/docker.sock
+        - name: ccache-host
+          hostPath:
+            path: /var/lib/buildfarm-ccache
+            type: DirectoryOrCreate
 ---
 apiVersion: v1
 kind: Service

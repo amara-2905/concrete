@@ -16,6 +16,7 @@ spec:
       containers:
         - name: redis
           image: redis:7-alpine
+          command: ["redis-server", "--save", "60", "1", "--appendonly", "yes"]
           ports:
             - containerPort: 6379
           volumeMounts:

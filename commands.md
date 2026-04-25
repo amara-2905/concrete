@@ -12,6 +12,7 @@ minikube -p minikube docker-env --shell powershell | Invoke-Expression
 docker build -f Dockerfile.cas       -t buildfarm/cas:latest       .
 docker build -f Dockerfile.scheduler -t buildfarm/scheduler:latest .
 docker build -f Dockerfile.worker    -t buildfarm/worker:latest    .
+docker build -f Dockerfile.toolchain -t buildfarm/toolchain:latest .
 minikube ssh "docker images | grep buildfarm"
 
 kubectl apply -f k8s/redis.yaml
@@ -46,7 +47,13 @@ kubectl get pods
 # Build
 
 ```powershell
-.\target\release\cli.exe --scheduler http://localhost:3000 build --dir .\test-project
+.\target\release\cli.exe --scheduler http://localhost:3000 build --dir .\test-project --out .\buildfarm-out\app
+```
+
+# Verify Build Output
+```powershell
+docker run --rm -v "${PWD}:/work" -w /work gcc:13 bash -lc "file ./buildfarm-out/app"
+docker run --rm -v "${PWD}:/work" -w /work gcc:13 bash -lc "chmod +x ./buildfarm-out/app && ./buildfarm-out/app"
 ```
 
 # Rebuild After Code Changes
@@ -56,8 +63,27 @@ minikube -p minikube docker-env --shell powershell | Invoke-Expression
 docker build -f Dockerfile.cas       -t buildfarm/cas:latest       .
 docker build -f Dockerfile.scheduler -t buildfarm/scheduler:latest .
 docker build -f Dockerfile.worker    -t buildfarm/worker:latest    .
-kubectl rollout restart deployment/cas deployment/scheduler deployment/worker
+docker build -f Dockerfile.toolchain -t buildfarm/toolchain:latest .
+kubectl rollout restart deployment/cas deployment/scheduler deployment/worker-compile deployment/worker-link
 kubectl rollout status deployment/scheduler
+kubectl rollout status deployment/worker-compile
+kubectl rollout status deployment/worker-link
+```
+
+# Check Worker Pool Status
+
+```powershell
+kubectl get deploy worker-compile worker-link
+kubectl get scaledobject worker-compile-scaler worker-link-scaler
+kubectl exec redis-0 -- redis-cli LLEN compile_queue
+kubectl exec redis-0 -- redis-cli LLEN link_queue
+```
+
+# Verify ccache is working
+
+```powershell
+minikube ssh "docker run --rm -v /var/lib/buildfarm-ccache:/ccache buildfarm/toolchain:latest ccache -s"
+minikube ssh "du -sh /var/lib/buildfarm-ccache"
 ```
 
 # Dashboard
@@ -103,15 +129,18 @@ curl http://localhost:39090/metrics
 ```powershell
 kubectl logs deployment/scheduler --tail=50
 kubectl logs deployment/cas --tail=50
-kubectl logs -l app=worker --tail=50
+kubectl logs deployment/worker-compile --tail=50
+kubectl logs deployment/worker-link --tail=50
 ```
 
 # Fault Tolerance Test
 
 ```powershell
 kubectl get pods -w
-.\target\release\cli.exe --scheduler http://localhost:3000 build --dir .\test-project
+.\target\release\cli.exe --scheduler http://localhost:3000 build --dir .\test-project --out .\buildfarm-out\app
 kubectl delete pod -l app=worker --wait=false
+kubectl get pods -w
+kubectl logs -l app=worker --tail=200
 ```
 
 # Stop
@@ -119,12 +148,3 @@ kubectl delete pod -l app=worker --wait=false
 ```powershell
 minikube stop
 ```
-
-.\target\release\cli.exe --scheduler http://localhost:3000 build --dir .\test-project --out .\buildfarm-out\app
-docker run --rm -v "${PWD}:/work" -w /work gcc:13 bash -lc "file ./buildfarm-out/app"
-docker run --rm -v "${PWD}:/work" -w /work gcc:13 bash -lc "chmod +x ./buildfarm-out/app && ./buildfarm-out/app" | Tee-Object -FilePath .\buildfarm-out\actual-output.txt
-@"
-Sum: 7
-Msg: Hello, BuildFarm!
-"@ | Set-Content .\buildfarm-out\expected-output.txt
-Compare-Object (Get-Content .\buildfarm-out\expected-output.txt) (Get-Content .\buildfarm-out\actual-output.txt)

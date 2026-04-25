@@ -4,19 +4,18 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tokio.workspace      = true
-anyhow.workspace     = true
-clap.workspace       = true
-indicatif.workspace  = true
-reqwest.workspace    = true
-serde.workspace      = true
-serde_json.workspace = true
-tracing.workspace    = true
-tonic.workspace        = true       # <-- add
-prost.workspace        = true       # <-- add
-tokio-stream.workspace = true       # <-- add
-walkdir.workspace      = true       # <-- add
+tokio.workspace        = true
+anyhow.workspace       = true
+clap.workspace         = true
+indicatif.workspace    = true
+reqwest.workspace      = true
+serde.workspace        = true
+serde_json.workspace   = true
+tonic.workspace        = true       
+prost.workspace        = true       
+tokio-stream.workspace = true      
+walkdir.workspace      = true       
 base64 = "0.22"
 
 [build-dependencies]
-tonic-build.workspace = true        # <-- add
+tonic-build.workspace = true        

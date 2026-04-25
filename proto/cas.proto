@@ -7,7 +7,24 @@ service CasService {
   rpc Exists   (Digest)             returns (ExistsResponse);
 }
 
-message UploadChunk    { bytes  data   = 1; }
-message DownloadChunk  { bytes  data   = 1; }
-message Digest         { string hash   = 1; uint64 size = 2; }
+enum Compression {
+  IDENTITY = 0;
+  ZSTD = 1;
+}
+
+message UploadChunk    {
+  bytes       data          = 1;
+  Compression compression   = 2;
+  uint64      original_size = 3;
+}
+message DownloadChunk  {
+  bytes       data          = 1;
+  Compression compression   = 2;
+  uint64      original_size = 3;
+}
+message Digest         {
+  string      hash        = 1;
+  uint64      size        = 2;
+  Compression compression = 3;
+}
 message ExistsResponse { bool   exists = 1; }

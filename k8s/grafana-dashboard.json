@@ -14,7 +14,7 @@
       "type": "stat",
       "title": "Active Workers",
       "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
-      "targets": [{ "expr": "kube_deployment_status_replicas_ready{deployment=\"worker\"}", "legendFormat": "Workers Ready" }]
+      "targets": [{ "expr": "sum(kube_deployment_status_replicas_ready{deployment=~\"worker-.*\"})", "legendFormat": "Workers Ready" }]
     },
     {
       "type": "stat",
@@ -44,7 +44,7 @@
       "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
       "targets": [
         { "expr": "work_queue_depth", "legendFormat": "Queue Depth" },
-        { "expr": "kube_deployment_status_replicas_ready{deployment=\"worker\"}", "legendFormat": "Active Workers" }
+        { "expr": "sum(kube_deployment_status_replicas_ready{deployment=~\"worker-.*\"})", "legendFormat": "Active Workers" }
       ]
     },
     {

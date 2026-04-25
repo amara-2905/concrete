@@ -15,7 +15,10 @@ use lazy_static::lazy_static;
 use tokio::sync::Semaphore;
 
 static ACTIVE_JOBS: AtomicU32 = AtomicU32::new(0);
-const MAX_SLOTS: u32 = 4;
+const DEFAULT_MAX_SLOTS: u32 = 4;
+const CONNECT_MAX_ATTEMPTS: u32 = 12;
+const CONNECT_BASE_DELAY_MS: u64 = 500;
+const CONNECT_MAX_DELAY_MS: u64 = 20000;
 
 lazy_static! {
     static ref CACHE_HITS: Counter =
@@ -38,34 +41,79 @@ async fn metrics_handler() -> impl axum::response::IntoResponse {
     )
 }
 
+fn worker_max_slots() -> u32 {
+    std::env::var("WORKER_MAX_SLOTS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_MAX_SLOTS)
+}
+
+fn worker_role() -> String {
+    match std::env::var("WORKER_ROLE") {
+        Ok(role) if role.eq_ignore_ascii_case("link") => "link".to_string(),
+        _ => "compile".to_string(),
+    }
+}
+
+fn connection_backoff_delay(attempt: u32) -> std::time::Duration {
+    let exp = 1u64 << attempt.saturating_sub(1).min(6);
+    let base_ms = CONNECT_BASE_DELAY_MS.saturating_mul(exp);
+    let capped_ms = base_ms.min(CONNECT_MAX_DELAY_MS);
+    let jitter_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() as u64) % 250)
+        .unwrap_or(0);
+    std::time::Duration::from_millis(capped_ms + jitter_ms)
+}
+
 async fn connect_redis_with_retry(
     redis_url: &str,
     label: &str,
 ) -> anyhow::Result<redis::aio::MultiplexedConnection> {
     let client = redis::Client::open(redis_url.to_string())?;
-    for i in 1..=10 {
+    for i in 1..=CONNECT_MAX_ATTEMPTS {
         match client.get_multiplexed_async_connection().await {
             Ok(conn) => return Ok(conn),
             Err(e) => {
-                tracing::warn!("{} redis connect attempt {}/10 failed: {}", label, i, e);
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let delay = connection_backoff_delay(i);
+                tracing::warn!(
+                    "{} redis connect attempt {}/{} failed: {} (retry in {:?})",
+                    label,
+                    i,
+                    CONNECT_MAX_ATTEMPTS,
+                    e,
+                    delay,
+                );
+                tokio::time::sleep(delay).await;
             }
         }
     }
-    anyhow::bail!("failed to connect redis ({}) after 10 attempts", label)
+    anyhow::bail!(
+        "failed to connect redis ({}) after {} attempts",
+        label,
+        CONNECT_MAX_ATTEMPTS,
+    )
 }
 
 async fn connect_cas_with_retry(cas_addr: &str) -> anyhow::Result<CasServiceClient<tonic::transport::Channel>> {
-    for i in 1..=10 {
+    for i in 1..=CONNECT_MAX_ATTEMPTS {
         match CasServiceClient::connect(cas_addr.to_string()).await {
             Ok(client) => return Ok(client),
             Err(e) => {
-                tracing::warn!("cas connect attempt {}/10 failed: {}", i, e);
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let delay = connection_backoff_delay(i);
+                tracing::warn!(
+                    "cas connect attempt {}/{} failed: {} (retry in {:?})",
+                    i,
+                    CONNECT_MAX_ATTEMPTS,
+                    e,
+                    delay,
+                );
+                tokio::time::sleep(delay).await;
             }
         }
     }
-    anyhow::bail!("failed to connect to CAS after 10 attempts")
+    anyhow::bail!("failed to connect to CAS after {} attempts",CONNECT_MAX_ATTEMPTS)
 }
 
 async fn process_job(
@@ -167,6 +215,9 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "redis://localhost:6379".into());
     let cas_addr = std::env::var("CAS_ADDR")
         .unwrap_or_else(|_| "http://localhost:50051".into());
+    let role = worker_role();
+    let max_slots = worker_max_slots();
+    let role_queue = format!("{}_queue", role);
 
     let mut conn = connect_redis_with_retry(&redis_url, "main").await?;
 
@@ -182,11 +233,11 @@ async fn main() -> anyhow::Result<()> {
     // ── Worker heartbeat ──────────────────────────────────────────────────────
     let worker_id = std::env::var("WORKER_ID")
         .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
-    let personal_queue = format!("queue:{}", worker_id);
     let heartbeat_key  = format!("worker:{}", worker_id);
 
     let mut heartbeat_conn = connect_redis_with_retry(&redis_url, "heartbeat").await?;
     let hb_key = heartbeat_key.clone();
+    let hb_role = role.clone();
 
     tokio::spawn(async move {
         loop {
@@ -200,7 +251,8 @@ async fn main() -> anyhow::Result<()> {
             redis::cmd("HSET")
                 .arg(&hb_key)
                 .arg("last_seen").arg(now)
-                .arg("max_slots").arg(MAX_SLOTS)
+                .arg("role").arg(&hb_role)
+                .arg("max_slots").arg(max_slots)
                 .arg("active").arg(active)
                 .query_async::<_, ()>(&mut heartbeat_conn)
                 .await.ok();
@@ -215,26 +267,23 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    tracing::info!("worker {} started, personal queue: {}", worker_id, personal_queue);
+    tracing::info!(
+        "worker {} started, role={}, queue={}, max_slots={}",
+        worker_id,
+        role,
+        role_queue,
+        max_slots
+    );
 
-    let slot_limiter = Arc::new(Semaphore::new(MAX_SLOTS as usize));
+    let slot_limiter = Arc::new(Semaphore::new(max_slots as usize));
 
     loop {
-        let payload: Option<String> = redis::cmd("RPOPLPUSH")
-            .arg(&personal_queue)
+        let payload: Option<String> = redis::cmd("BRPOPLPUSH")
+            .arg(&role_queue)
             .arg("processing_queue")
+            .arg(5)
             .query_async(&mut conn)
             .await?;
-
-        let payload = match payload {
-            Some(p) => Some(p),
-            None => redis::cmd("BRPOPLPUSH")
-                .arg("work_queue")
-                .arg("processing_queue")
-                .arg(5)
-                .query_async(&mut conn)
-                .await?,
-        };
 
         if let Some(payload) = payload {
             let permit = slot_limiter.clone().acquire_owned().await?;

@@ -11,6 +11,9 @@ use bollard::models::HostConfig;
 use tokio_stream::StreamExt;
 use common::action::BuildAction;
 
+const CCACHE_HOST_PATH: &str = "/var/lib/buildfarm-ccache";
+const CCACHE_CONTAINER_PATH: &str = "/ccache";
+
 pub struct RunResult {
     pub exit_code: i64,
     pub logs:      String,
@@ -25,9 +28,22 @@ pub async fn run_action(
     let image  = std::env::var("TOOLCHAIN_IMAGE")
         .unwrap_or_else(|_| "gcc:13".into());
 
-    let env: Vec<String> = action.env.iter()
+    let mut env: Vec<String> = action.env.iter()
         .map(|(k, v)| format!("{}={}", k, v))
         .collect();
+
+    if !env.iter().any(|e| e.starts_with("CCACHE_DIR=")) {
+        env.push(format!("CCACHE_DIR={}", CCACHE_CONTAINER_PATH));
+    }
+    if !env.iter().any(|e| e.starts_with("CCACHE_MAXSIZE=")) {
+        env.push("CCACHE_MAXSIZE=10G".to_string());
+    }
+    if !env.iter().any(|e| e.starts_with("CCACHE_COMPILERCHECK=")) {
+        env.push("CCACHE_COMPILERCHECK=content".to_string());
+    }
+    if !env.iter().any(|e| e.starts_with("CCACHE_BASEDIR=")) {
+        env.push("CCACHE_BASEDIR=/workspace".to_string());
+    }
 
     let container = docker.create_container(
         None::<CreateContainerOptions<&str>>,
@@ -38,6 +54,7 @@ pub async fn run_action(
             network_disabled: Some(true),
             env:              Some(env.iter().map(|s| s.as_str()).collect()),
             host_config: Some(HostConfig {
+                binds: Some(vec![format!("{}:{}", CCACHE_HOST_PATH, CCACHE_CONTAINER_PATH)]),
                 ..Default::default()
             }),
             ..Default::default()

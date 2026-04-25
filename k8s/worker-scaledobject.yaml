@@ -1,10 +1,11 @@
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
-  name: worker-scaler
+  name: worker-compile-scaler
 spec:
   scaleTargetRef:
-    name: worker
+    name: worker-compile
+  pollingInterval: 1
   minReplicaCount: 1
   maxReplicaCount: 20
   cooldownPeriod: 30
@@ -12,5 +13,23 @@ spec:
     - type: redis
       metadata:
         address: redis.default.svc.cluster.local:6379
-        listName: work_queue
+        listName: compile_queue
         listLength: "5"
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker-link-scaler
+spec:
+  scaleTargetRef:
+    name: worker-link
+  pollingInterval: 1
+  minReplicaCount: 1
+  maxReplicaCount: 8
+  cooldownPeriod: 30
+  triggers:
+    - type: redis
+      metadata:
+        address: redis.default.svc.cluster.local:6379
+        listName: link_queue
+        listLength: "1"

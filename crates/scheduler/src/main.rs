@@ -70,6 +70,11 @@ async fn main() -> anyhow::Result<()> {
     // ── HTTP server on :3000 (CLI-facing) ─────────────────────────────────────
     let app = axum::Router::new()
         .route("/builds", axum::routing::post(http::submit_build))
+        .route("/builds/:build_id", axum::routing::get(http::get_build))
+        .route(
+            "/builds/:build_id/artifacts/:artifact_name",
+            axum::routing::get(http::download_artifact),
+        )
         .with_state(app_state.clone());
     let http_addr = "0.0.0.0:3000".parse::<std::net::SocketAddr>()?;
     tracing::info!("scheduler HTTP API listening on {}", http_addr);

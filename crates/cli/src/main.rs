@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use tokio_stream::StreamExt;
 use base64::Engine;
+use serde::Deserialize;
 
 pub mod buildfarm {
     tonic::include_proto!("buildfarm");
@@ -31,8 +32,23 @@ enum Commands {
 
         #[arg(short = 'f', long)]
         flag: Vec<String>,
+
+        #[arg(long, default_value = "buildfarm-out/app")]
+        out: PathBuf,
     },
     Stats,
+}
+
+#[derive(Debug, Deserialize)]
+struct BuildStatus {
+    status: String,
+    stderr: Option<String>,
+    final_output: Option<ArtifactRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactRef {
+    path: String,
 }
 
 fn collect_files(dir: &PathBuf) -> anyhow::Result<Vec<(String, String)>> {
@@ -61,8 +77,8 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.cmd {
-        Commands::Build { dir, compiler, flag } => {
-            cmd_build(&cli.scheduler, dir, compiler, flag).await?;
+        Commands::Build { dir, compiler, flag, out } => {
+            cmd_build(&cli.scheduler, dir, compiler, flag, out).await?;
         }
         Commands::Stats => {
             println!("stats: scheduler={}", cli.scheduler);
@@ -77,6 +93,7 @@ async fn cmd_build(
     dir:       PathBuf,
     compiler:  String,
     flags:     Vec<String>,
+    out_path:  PathBuf,
 ) -> anyhow::Result<()> {
     // ── Step 1: collect all source + header files ─────────────────────────────
     let files = collect_files(&dir)?;
@@ -131,7 +148,7 @@ async fn cmd_build(
         ))?;
 
     let mut stream = client
-        .watch_build(WatchRequest { build_id })
+        .watch_build(WatchRequest { build_id: build_id.clone() })
         .await?.into_inner();
 
     let pb = indicatif::ProgressBar::new(100);
@@ -140,17 +157,78 @@ async fn cmd_build(
             .template("{spinner} [{bar:40.cyan/blue}] {pos}/{len} ({msg})")?
     );
 
+    let mut final_status = String::from("queued");
+    let mut final_stderr = String::new();
     while let Some(event) = stream.next().await {
         let e = event?;
         pb.set_length(e.total as u64);
         pb.set_position(e.completed as u64);
         pb.set_message(format!("{} cached", e.cache_hits));
+        if !e.stderr.is_empty() {
+            final_stderr = e.stderr.clone();
+        }
         match e.status.as_str() {
-            "completed" => { pb.finish_with_message("build complete ✓"); break; }
-            "failed"    => { pb.abandon_with_message("build failed ✗");  break; }
+            "completed" => {
+                final_status = "completed".to_string();
+                pb.finish_with_message("build complete :)");
+                break;
+            }
+            "failed"    => {
+                final_status = "failed".to_string();
+                pb.abandon_with_message("build failed :(");
+                break;
+            }
             _ => {}
         }
     }
+
+    if final_status == "failed" {
+        if final_stderr.is_empty() {
+            let status: BuildStatus = reqwest::Client::new()
+                .get(format!("{}/builds/{}", scheduler, build_id))
+                .send().await?
+                .json().await?;
+            if let Some(stderr) = status.stderr {
+                final_stderr = stderr;
+            }
+        }
+        if !final_stderr.is_empty() {
+            eprintln!("\nBuild stderr:\n{}", final_stderr);
+        }
+        anyhow::bail!("remote build failed");
+    }
+
+    let status: BuildStatus = reqwest::Client::new()
+        .get(format!("{}/builds/{}", scheduler, build_id))
+        .send().await?
+        .json().await?;
+
+    if status.status != "completed" {
+        anyhow::bail!("build ended in unexpected status: {}", status.status);
+    }
+
+    let artifact = status
+        .final_output
+        .ok_or_else(|| anyhow::anyhow!("scheduler did not expose final artifact"))?;
+
+    let artifact_bytes = reqwest::Client::new()
+        .get(format!(
+            "{}/builds/{}/artifacts/{}",
+            scheduler,
+            build_id,
+            artifact.path
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    if let Some(parent) = out_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(&out_path, &artifact_bytes).await?;
+    println!("downloaded artifact to {}", out_path.display());
 
     Ok(())
 }

@@ -39,9 +39,10 @@ impl SchedulerService for SchedulerServiceImpl {
                     s.total,
                     s.completed,
                     s.cache_hits,
+                    s.stderr.clone().unwrap_or_default(),
                 ));
 
-                if let Some((status, total, completed, cache_hits)) = snapshot {
+                if let Some((status, total, completed, cache_hits, stderr)) = snapshot {
                     let done = status == "completed" || status == "failed";
                     let _ = tx.send(Ok(BuildEvent {
                         build_id:   build_id.clone(),
@@ -49,7 +50,7 @@ impl SchedulerService for SchedulerServiceImpl {
                         total,
                         completed,
                         cache_hits,
-                        stderr:     String::new(),
+                        stderr,
                     })).await;
                     if done { break; }
                 }

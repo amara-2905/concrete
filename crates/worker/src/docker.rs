@@ -139,7 +139,7 @@ async fn download_dir_from_container(
     }
     let cursor = std::io::Cursor::new(tar_bytes);
     let mut archive = tar::Archive::new(cursor);
-    tokio::fs::create_dir_all(local_dir).await?;
+    std::fs::create_dir_all(local_dir)?;
     for entry in archive.entries()? {
         let mut entry = entry?;
         let entry_path = entry.path()?.to_path_buf();
@@ -149,10 +149,10 @@ async fn download_dir_from_container(
         if stripped.as_os_str().is_empty() { continue; }
         let dest = local_dir.join(&stripped);
         if entry.header().entry_type().is_dir() {
-            tokio::fs::create_dir_all(&dest).await?;
+            std::fs::create_dir_all(&dest)?;
         } else {
             if let Some(parent) = dest.parent() {
-                tokio::fs::create_dir_all(parent).await?;
+                std::fs::create_dir_all(parent)?;
             }
             entry.unpack(&dest)?;
         }

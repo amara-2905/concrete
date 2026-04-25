@@ -119,3 +119,12 @@ kubectl delete pod -l app=worker --wait=false
 ```powershell
 minikube stop
 ```
+
+.\target\release\cli.exe --scheduler http://localhost:3000 build --dir .\test-project --out .\buildfarm-out\app
+docker run --rm -v "${PWD}:/work" -w /work gcc:13 bash -lc "file ./buildfarm-out/app"
+docker run --rm -v "${PWD}:/work" -w /work gcc:13 bash -lc "chmod +x ./buildfarm-out/app && ./buildfarm-out/app" | Tee-Object -FilePath .\buildfarm-out\actual-output.txt
+@"
+Sum: 7
+Msg: Hello, BuildFarm!
+"@ | Set-Content .\buildfarm-out\expected-output.txt
+Compare-Object (Get-Content .\buildfarm-out\expected-output.txt) (Get-Content .\buildfarm-out\actual-output.txt)

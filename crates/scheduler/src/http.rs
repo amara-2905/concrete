@@ -1,17 +1,26 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use axum::{extract::State, response::IntoResponse, Json};
+use axum::{
+    extract::{Path, State},
+    http::{header, HeaderValue, StatusCode},
+    response::IntoResponse,
+    Json,
+};
 use base64::Engine;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_stream::StreamExt;
-use common::action::BuildAction;
+use common::action::{BuildAction, InputFile, OutputFile};
+use common::digest::FileDigest;
 use crate::dag::BuildGraph;
 use crate::scanner::scan_dependencies;
-use crate::action_builder::ActionBuilder;
+use crate::action_builder::{compute_action_key, ActionBuilder};
+use crate::buildfarm::cas_service_client::CasServiceClient;
+use crate::buildfarm::Digest;
 use lazy_static::lazy_static;
 use prometheus::{register_counter, register_gauge, register_histogram, Counter, Gauge, Histogram};
+use tokio::sync::Semaphore;
 
 lazy_static! {
     pub static ref CACHE_HITS: Counter =
@@ -75,18 +84,37 @@ pub struct BuildState {
     pub total:      i32,
     pub completed:  i32,
     pub cache_hits: i32,
+    pub stderr:     Option<String>,
+    pub final_output: Option<OutputFile>,
 }
 
 impl BuildState {
     pub fn new() -> Self {
-        Self { status: "queued".into(), total: 0, completed: 0, cache_hits: 0 }
+        Self {
+            status: "queued".into(),
+            total: 0,
+            completed: 0,
+            cache_hits: 0,
+            stderr: None,
+            final_output: None,
+        }
     }
 }
 
-#[derive(Serialize)]
-struct DispatchJob<'a> {
-    action:     &'a BuildAction,
-    action_key: &'a str,
+#[derive(Debug, Serialize)]
+struct DispatchJob {
+    action:     BuildAction,
+    action_key: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BuildStatusResponse {
+    pub status:      String,
+    pub total:       i32,
+    pub completed:   i32,
+    pub cache_hits:  i32,
+    pub stderr:      Option<String>,
+    pub final_output: Option<OutputFile>,
 }
 
 pub async fn submit_build(State(state): State<AppState>,Json(req): Json<BuildRequest>,) -> impl IntoResponse {
@@ -101,16 +129,136 @@ async fn process_build(build_id: String, req: BuildRequest, state: AppState) {
         tracing::error!("build {} failed: {}", build_id, e);
         if let Some(mut entry) = state.builds.get_mut(&build_id) {
             entry.status = "failed".into();
+            entry.stderr = Some(e.to_string());
         }
     }
 }
 
-async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> String {
-    let keys: Vec<String> = redis::cmd("KEYS")
-        .arg("worker:*")
-        .query_async(conn)
+pub async fn get_build(
+    State(state): State<AppState>,
+    Path(build_id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(entry) = state.builds.get(&build_id) {
+        let response = BuildStatusResponse {
+            status: entry.status.clone(),
+            total: entry.total,
+            completed: entry.completed,
+            cache_hits: entry.cache_hits,
+            stderr: entry.stderr.clone(),
+            final_output: entry.final_output.clone(),
+        };
+        (StatusCode::OK, Json(response)).into_response()
+    } else {
+        (StatusCode::NOT_FOUND, Json(json!({"error": "build not found"}))).into_response()
+    }
+}
+
+pub async fn download_artifact(
+    State(state): State<AppState>,
+    Path((build_id, artifact_name)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let artifact = if let Some(entry) = state.builds.get(&build_id) {
+        if entry.status != "completed" {
+            return (StatusCode::CONFLICT, Json(json!({"error": "build not completed"}))).into_response();
+        }
+        match &entry.final_output {
+            Some(output) if output.path == artifact_name => output.clone(),
+            Some(_) | None => {
+                return (StatusCode::NOT_FOUND, Json(json!({"error": "artifact not found"}))).into_response();
+            }
+        }
+    } else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "build not found"}))).into_response();
+    };
+
+    let mut cas: CasServiceClient<tonic::transport::Channel> = match CasServiceClient::connect(state.cas_addr.clone()).await {
+        Ok(client) => client,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("failed to connect to CAS: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    let mut stream = match cas
+        .download(Digest {
+            hash: artifact.digest.hash,
+            size: artifact.digest.size,
+        })
         .await
-        .unwrap_or_default();
+    {
+        Ok(resp) => resp.into_inner(),
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("failed to download artifact: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(c) => bytes.extend_from_slice(&c.data),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({"error": format!("CAS stream failed: {}", e)})),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let disposition = format!("attachment; filename=\"{}\"", artifact_name);
+    let headers = [
+        (header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")),
+        (
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_str(&disposition).unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+        ),
+    ];
+
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+async fn list_worker_keys(conn: &mut redis::aio::MultiplexedConnection) -> Vec<String> {
+    let mut cursor: u64 = 0;
+    let mut keys = Vec::new();
+
+    loop {
+        let reply: Result<(u64, Vec<String>), _> = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg("worker:*")
+            .arg("COUNT")
+            .arg(100)
+            .query_async(conn)
+            .await;
+
+        match reply {
+            Ok((next, mut batch)) => {
+                keys.append(&mut batch);
+                cursor = next;
+                if cursor == 0 {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("SCAN worker:* failed: {}", e);
+                break;
+            }
+        }
+    }
+
+    keys
+}
+
+async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> String {
+    let keys = list_worker_keys(conn).await;
 
     if keys.is_empty() {
         return "work_queue".to_string();
@@ -148,6 +296,104 @@ async fn pick_worker_queue(conn: &mut redis::aio::MultiplexedConnection) -> Stri
     }
 
     best_queue
+}
+
+#[derive(Debug)]
+struct ActionExecutionResult {
+    outputs: Vec<OutputFile>,
+    cache_hit: bool,
+}
+
+async fn execute_action(
+    action: BuildAction,
+    redis_url: String,
+) -> anyhow::Result<ActionExecutionResult> {
+    let redis = redis::Client::open(redis_url.clone())?;
+    let mut conn = redis.get_multiplexed_async_connection().await?;
+
+    let cached: Option<String> = redis::cmd("GET")
+        .arg(&action.action_key)
+        .query_async(&mut conn)
+        .await?;
+
+    if let Some(cached) = cached {
+        let outputs: Vec<OutputFile> = serde_json::from_str(&cached)?;
+        return Ok(ActionExecutionResult {
+            outputs,
+            cache_hit: true,
+        });
+    }
+
+    CACHE_MISSES.inc();
+    QUEUE_DEPTH.inc();
+
+    let queue = pick_worker_queue(&mut conn).await;
+    let job = serde_json::to_string(&DispatchJob {
+        action: action.clone(),
+        action_key: action.action_key.clone(),
+    })?;
+
+    redis::cmd("RPUSH")
+        .arg(&queue)
+        .arg(job)
+        .query_async::<_, ()>(&mut conn)
+        .await?;
+
+    wait_for_action(&action.id, &redis_url).await?;
+
+    QUEUE_DEPTH.dec();
+
+    let outputs_json: Option<String> = redis::cmd("GET")
+        .arg(&action.action_key)
+        .query_async(&mut conn)
+        .await?;
+
+    let outputs_json = outputs_json.ok_or_else(|| {
+        anyhow::anyhow!(
+            "worker completed action {} but cache entry {} was missing",
+            action.id,
+            action.action_key
+        )
+    })?;
+
+    let outputs: Vec<OutputFile> = serde_json::from_str(&outputs_json)?;
+
+    Ok(ActionExecutionResult {
+        outputs,
+        cache_hit: false,
+    })
+}
+
+fn make_link_action(compiler: &str, objects: Vec<OutputFile>) -> BuildAction {
+    let mut inputs: Vec<InputFile> = objects
+        .iter()
+        .map(|o| InputFile {
+            path: format!("objs/{}", o.path),
+            digest: FileDigest {
+                hash: o.digest.hash.clone(),
+                size: o.digest.size,
+            },
+        })
+        .collect();
+    inputs.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut command = Vec::new();
+    command.push(compiler.to_string());
+    for input in &inputs {
+        command.push(input.path.clone());
+    }
+    command.push("-o".to_string());
+    command.push("/outputs/app".to_string());
+
+    let action_key = compute_action_key(&inputs, compiler, &[], "link:app");
+
+    BuildAction {
+        id: uuid::Uuid::new_v4().to_string(),
+        action_key,
+        command,
+        inputs,
+        env: vec![("SOURCE_DATE_EPOCH".to_string(), "0".to_string())],
+    }
 }
 
 pub async fn run_build(build_id: String,req:      BuildRequest,state:    AppState,) -> anyhow::Result<()> {
@@ -195,44 +441,69 @@ pub async fn run_build(build_id: String,req:      BuildRequest,state:    AppStat
         graph.add_action(action);
     }
 
+    let compile_actions: Vec<BuildAction> = graph
+        .dispatch_order()?
+        .into_iter()
+        .cloned()
+        .collect();
+
     if let Some(mut entry) = state.builds.get_mut(&build_id) {
-        entry.total = graph.len() as i32;
+        entry.total = (compile_actions.len() + 1) as i32;
     }
 
-    let redis = redis::Client::open(state.redis_url.clone())?;
-    let mut conn = redis.get_multiplexed_async_connection().await?;
+    let compile_parallelism = std::cmp::max(1, std::cmp::min(16, compile_actions.len()));
+    let semaphore = Arc::new(Semaphore::new(compile_parallelism));
+    let mut handles = Vec::with_capacity(compile_actions.len());
 
-    for action in graph.dispatch_order()? {
-        let key = &action.action_key;
+    for action in compile_actions {
+        let permit = semaphore.clone().acquire_owned().await?;
+        let redis_url = state.redis_url.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let action_id = action.id.clone();
+            let result = execute_action(action, redis_url).await;
+            (action_id, result)
+        }));
+    }
 
-        let cached: Option<String> = redis::cmd("GET")
-            .arg(key)
-            .query_async(&mut conn)
-            .await?;
+    let mut all_object_outputs = Vec::new();
+    for handle in handles {
+        let (action_id, result) = handle.await?;
+        let result = result?;
 
-        if cached.is_some() {
-            tracing::info!("cache hit for action {}", action.id);
+        if result.cache_hit {
             CACHE_HITS.inc();
-            state.record_hit(&build_id, &action.id);
-            continue;
+            state.record_hit(&build_id, &action_id);
+        } else {
+            state.record_complete(&build_id, &action_id);
         }
 
-        CACHE_MISSES.inc();
-        QUEUE_DEPTH.inc();
+        all_object_outputs.extend(result.outputs);
+    }
 
-        let job   = serde_json::to_string(&DispatchJob { action, action_key: key })?;
-        let queue = pick_worker_queue(&mut conn).await;
-        tracing::info!("dispatching action {} to queue: {}", action.id, queue);
+    if all_object_outputs.is_empty() {
+        anyhow::bail!("compile stage produced no object outputs");
+    }
 
-        redis::cmd("RPUSH")
-            .arg(&queue)
-            .arg(&job)
-            .query_async::<_, ()>(&mut conn)
-            .await?;
+    let link_action = make_link_action(&req.compiler, all_object_outputs);
+    let link_result = execute_action(link_action.clone(), state.redis_url.clone()).await?;
+    if link_result.cache_hit {
+        CACHE_HITS.inc();
+        state.record_hit(&build_id, &link_action.id);
+    } else {
+        state.record_complete(&build_id, &link_action.id);
+    }
 
-        wait_for_action(&action.id, &state.redis_url).await?;
-        QUEUE_DEPTH.dec();
-        state.record_complete(&build_id, &action.id);
+    let final_output = link_result
+        .outputs
+        .iter()
+        .find(|o| o.path == "app")
+        .cloned()
+        .or_else(|| link_result.outputs.first().cloned())
+        .ok_or_else(|| anyhow::anyhow!("link action produced no output"))?;
+
+    if let Some(mut entry) = state.builds.get_mut(&build_id) {
+        entry.final_output = Some(final_output);
     }
 
     state.mark_success(&build_id);

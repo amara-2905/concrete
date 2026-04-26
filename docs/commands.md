@@ -1,4 +1,6 @@
-## First Time Setup
+## Commands to run the Project
+
+### First Time Setup
 Start minikube in a Docker Container
 ```powershell
 minikube start --cpus=6 --memory=7g --driver=docker
@@ -55,7 +57,7 @@ Stop minikube after the build process is done
 minikube stop
 ```
 
-## Do this every session
+### Do this every session
 Start the minikube container
 ```powershell
 minikube start
@@ -78,18 +80,18 @@ To check which pods are running:
 kubectl get pods
 ```
 
-## Build the Project (cpp Project)
+### Build the Project (cpp Project)
 ```powershell
 .\target\release\cli.exe --scheduler http://localhost:3000 build --dir .\test-project --out .\buildfarm-out\app
 ```
 
-## Verification of the Build Outputs
+### Verification of the Build Outputs
 ```powershell
 docker run --rm -v "${PWD}:/work" -w /work gcc:13 bash -lc "file ./buildfarm-out/app"
 docker run --rm -v "${PWD}:/work" -w /work gcc:13 bash -lc "chmod +x ./buildfarm-out/app && ./buildfarm-out/app"
 ```
 
-## Rebuild After Code Changes
+### Rebuild After Code Changes
 ```powershell
 minikube -p minikube docker-env --shell powershell | Invoke-Expression
 docker build -f Dockerfile.cas       -t buildfarm/cas:latest       .
@@ -102,7 +104,7 @@ kubectl rollout status deployment/worker-compile
 kubectl rollout status deployment/worker-link
 ```
 
-## Check Worker Pool Status
+### Check Worker Pool Status
 ```powershell
 kubectl get deploy worker-compile worker-link
 kubectl get scaledobject worker-compile-scaler worker-link-scaler
@@ -110,13 +112,13 @@ kubectl exec redis-0 -- redis-cli LLEN compile_queue
 kubectl exec redis-0 -- redis-cli LLEN link_queue
 ```
 
-## Verify ccache is working
+### Verify ccache is working
 ```powershell
 minikube ssh "docker run --rm -v /var/lib/buildfarm-ccache:/ccache buildfarm/toolchain:latest ccache -s"
 minikube ssh "du -sh /var/lib/buildfarm-ccache"
 ```
 
-## Dashboard
+### Dashboard
 ```powershell
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
 helm repo update
@@ -135,12 +137,12 @@ kubectl patch service cas       -p '{"metadata":{"labels":{"monitored-by":"prome
 kubectl port-forward -n monitoring service/monitoring-grafana 4000:80
 ```
 
-## MinIO Console
+### MinIO Console
 ```powershell
 kubectl port-forward pod/minio-0 9001:9001
 ```
 
-## Check Metrics
+### Check Metrics
 ```powershell
 kubectl port-forward service/scheduler 19090:9090
 kubectl port-forward service/cas 29090:9090
@@ -151,7 +153,7 @@ curl http://localhost:29090/metrics
 curl http://localhost:39090/metrics
 ```
 
-## Logs
+### Logs
 ```powershell
 kubectl logs deployment/scheduler --tail=50
 kubectl logs deployment/cas --tail=50

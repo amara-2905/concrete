@@ -141,63 +141,12 @@ async fn process_job(
     ACTIVE_JOBS.fetch_add(1, Ordering::Relaxed);
     let timer = BUILD_DURATION.start_timer();
 
-    match execute::execute(&job.action, &job.action_key, &mut cas, &mut conn).await {
+    match execute::execute(&job.action, &job.action_key, &payload, &mut cas, &mut conn).await {
         Ok(_) => {
-            redis::cmd("LREM")
-                .arg("processing_queue")
-                .arg(1)
-                .arg(&payload)
-                .query_async::<_, ()>(&mut conn)
-                .await?;
-            redis::cmd("HDEL")
-                .arg("job_timestamps")
-                .arg(&job.action.id)
-                .query_async::<_, ()>(&mut conn)
-                .await?;
             tracing::info!("action {} completed successfully", job.action.id);
         }
         Err(e) => {
             tracing::error!("action {} failed: {}", job.action.id, e);
-
-            if let Err(err) = redis::cmd("LREM")
-                .arg("processing_queue")
-                .arg(1)
-                .arg(&payload)
-                .query_async::<_, ()>(&mut conn)
-                .await
-            {
-                tracing::warn!(
-                    "failed to remove failed action {} from processing queue: {}",
-                    job.action.id,
-                    err
-                );
-            }
-
-            if let Err(err) = redis::cmd("HDEL")
-                .arg("job_timestamps")
-                .arg(&job.action.id)
-                .query_async::<_, ()>(&mut conn)
-                .await
-            {
-                tracing::warn!(
-                    "failed to clear timestamp for failed action {}: {}",
-                    job.action.id,
-                    err
-                );
-            }
-
-            if let Err(err) = redis::cmd("PUBLISH")
-                .arg(format!("done:{}", job.action.id))
-                .arg(format!("error: {}", e))
-                .query_async::<_, ()>(&mut conn)
-                .await
-            {
-                tracing::warn!(
-                    "failed to publish failure for action {}: {}",
-                    job.action.id,
-                    err
-                );
-            }
         }
     }
 

@@ -36,6 +36,7 @@ async fn upload_streaming(
 pub async fn execute(
     action:     &BuildAction,
     action_key: &str,
+    payload:    &str,
     cas:        &mut CasServiceClient<Channel>,
     redis_conn: &mut redis::aio::MultiplexedConnection,
 ) -> anyhow::Result<()> {
@@ -50,6 +51,16 @@ pub async fn execute(
     // 2. Run compiler inside Docker
     let result = run_action(action, &sandbox, &output_dir).await?;
     if result.exit_code != 0 {
+        // Remove from processing_queue before notifying scheduler
+        redis::cmd("LREM")
+            .arg("processing_queue")
+            .arg(1)
+            .arg(payload)
+            .query_async::<_, ()>(redis_conn).await?;
+        redis::cmd("HDEL")
+            .arg("job_timestamps")
+            .arg(&action.id)
+            .query_async::<_, ()>(redis_conn).await?;
         redis::cmd("PUBLISH")
             .arg(format!("done:{}", action.id))
             .arg(format!("error:{}", result.logs))
@@ -81,7 +92,19 @@ pub async fn execute(
         .arg("EX").arg(604800)
         .query_async::<_, ()>(redis_conn).await?;
 
-    // 5. Notify scheduler this action is done
+    // 5. Remove from processing_queue BEFORE publishing
+    //    Prevents watchdog from re-queuing while scheduler is being notified
+    redis::cmd("LREM")
+        .arg("processing_queue")
+        .arg(1)
+        .arg(payload)
+        .query_async::<_, ()>(redis_conn).await?;
+    redis::cmd("HDEL")
+        .arg("job_timestamps")
+        .arg(&action.id)
+        .query_async::<_, ()>(redis_conn).await?;
+
+    // 6. Notify scheduler this action is done
     redis::cmd("PUBLISH")
         .arg(format!("done:{}", action.id))
         .arg("ok")

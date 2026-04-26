@@ -4,10 +4,15 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ccache \
     && rm -rf /var/lib/apt/lists/*
 
+RUN ln -sf /usr/bin/ccache /usr/lib/ccache/g++ \
+ && ln -sf /usr/bin/ccache /usr/lib/ccache/gcc \
+ && ln -sf /usr/bin/ccache /usr/lib/ccache/cc \
+ && ln -sf /usr/bin/ccache /usr/lib/ccache/c++
+
 ENV CCACHE_DIR=/ccache
 ENV CCACHE_MAXSIZE=10G
 ENV CCACHE_COMPILERCHECK=content
 ENV CCACHE_BASEDIR=/workspace
 ENV PATH=/usr/lib/ccache:${PATH}
 
-RUN mkdir -p /ccache
+RUN mkdir -p /ccache && chmod 777 /ccache

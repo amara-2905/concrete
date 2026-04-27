@@ -7,7 +7,7 @@
       "type": "stat",
       "title": "Cache Hit Rate",
       "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
-      "targets": [{ "expr": "rate(build_cache_hits_total[5m]) / (rate(build_cache_hits_total[5m]) + rate(build_cache_misses_total[5m])) * 100", "legendFormat": "Hit Rate %" }],
+      "targets": [{ "expr": "build_cache_hits_total / (build_cache_hits_total + build_cache_misses_total) * 100", "legendFormat": "Hit Rate %" }],
       "fieldConfig": { "defaults": { "unit": "percent", "thresholds": { "steps": [{"color":"red","value":0},{"color":"yellow","value":50},{"color":"green","value":80}] } } }
     },
     {
@@ -52,8 +52,8 @@
       "title": "Build Duration (p50 / p99)",
       "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
       "targets": [
-        { "expr": "histogram_quantile(0.50, rate(build_duration_seconds_bucket[5m]))", "legendFormat": "p50" },
-        { "expr": "histogram_quantile(0.99, rate(build_duration_seconds_bucket[5m]))", "legendFormat": "p99" }
+        { "expr": "histogram_quantile(0.50, sum(rate(build_duration_seconds_bucket{job=\"scheduler\"}[5m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.99, sum(rate(build_duration_seconds_bucket{job=\"scheduler\"}[5m])) by (le))", "legendFormat": "p99" }
       ],
       "fieldConfig": { "defaults": { "unit": "s" } }
     },
